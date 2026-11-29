@@ -151,7 +151,7 @@ def make_ctx(ha, cfg, params, now=None, wx=None, room=None, soc=None):
             soc_pct = 50.0
         soc = soc_pct / 100 * cfg["battery"]["capacity_kwh"]
     ctx = {"start_dt": start, "hours": hours, "t_room0": room, "soc0_kwh": max(cfg["battery"]["reserve_kwh"], soc),
-           "tomorrow": tomorrow, "terminal_ref_c": 19.5,
+           "tomorrow": tomorrow, "terminal_ref_c": cfg["comfort"].get("end_of_day_c", 19.5),
            "outdoor": data.series_fn(wx, "t", params.get("outdoor_bias_c", 0.0)),
            "radiation": data.series_fn(wx, "rad")}
     return ctx, [(t, v["t"]) for t, v in wx]
@@ -163,8 +163,12 @@ def strategies(cfg, ctx, current_vals):
     for (a, b), v in zip(cfg["blocks"], current_vals):
         in_cosy = any(x <= a < y for x, y in cfg["tariff"]["cosy"])
         cosy_only.append(v if in_cosy else cfg["comfort"]["min_setpoint_c"])
+    slf = cfg.get("steady_low_flow") or {}
+    o = cfg["occupancy"]
+    asleep = lambda a, b: (a + b) / 2 >= o["sleep_from"] or (a + b) / 2 < o["sleep_to"]   # block midpoint in the sleep window
+    low_flow = [slf.get("night_c", 19.5) if asleep(a, b) else slf.get("day_c", 20.0) for a, b in cfg["blocks"]]
     return {"Current routine": current_vals, "Steady comfort temp (battery covers gaps)": steady,
-            "Cosy windows only (floors off-peak)": cosy_only}
+            "Cosy windows only (floors off-peak)": cosy_only, "Steady low-flow": low_flow}
 
 
 def battery_limits(ha, cfg):
@@ -213,14 +217,17 @@ def build_plan(ha, cfg, params, now=None, wx=None):
         return {"values": vals, "offsets": offs, **{k: r[k] for k in SUMMARY_KEYS}}
 
     strat = strategies(cfg, ctx, current)
+    low_offs = [ocands[0]] * len(cfg["blocks"]) if use_off and ocands else cur_offs   # coolest water allowed
     results = {}
     for name, vals in strat.items():
-        results[name] = summary(vals, cur_offs, ev(vals, cur_offs))
+        offs = low_offs if name == "Steady low-flow" else cur_offs
+        results[name] = summary(vals, offs, ev(vals, offs))
     # 1) setpoints only (offset left where it is), 2) then setpoints and offsets together
-    sp_vals, _, _ = model.optimise(cfg, params, ctx, fixed, list(strat.values()), offsets=cur_offs, fixed_off=fixed_off)
+    passes = cfg.get("optimiser", {}).get("passes", 4)
+    sp_vals, _, _ = model.optimise(cfg, params, ctx, fixed, list(strat.values()), offsets=cur_offs, fixed_off=fixed_off, passes=passes)
     if use_off:
-        best_vals, best_offs, _ = model.optimise(cfg, params, ctx, fixed, [sp_vals], offsets=cur_offs, fixed_off=fixed_off,
-                                                 tune_offsets=True, offset_cands=ocands)
+        best_vals, best_offs, _ = model.optimise(cfg, params, ctx, fixed, [sp_vals, strat["Steady low-flow"]], offsets=cur_offs,
+                                                 fixed_off=fixed_off, tune_offsets=True, offset_cands=ocands, passes=passes)
         results["Setpoints only (offset unchanged, for reference)"] = summary(sp_vals, cur_offs, ev(sp_vals, cur_offs))
     else:
         best_vals, best_offs = sp_vals, None
@@ -230,8 +237,10 @@ def build_plan(ha, cfg, params, now=None, wx=None):
     results["Optimised (no battery, for reference)"] = summary(best_vals, best_offs, nb)
     cur_trace = ev(current, cur_offs, trace=True)["trace"]
     chosen_name = "Optimised"
-    # stability rule: only deviate from the current routine if it saves at least 2p
-    if results["Current routine"]["total"] - results["Optimised"]["total"] < 0.02:
+    # stability rule: only move away from your routine if the optimised plan scores clearly better
+    rt = results["Current routine"]["total"]
+    gain = 100 * (rt - results["Optimised"]["total"]) / rt if rt > 0.1 else (rt - results["Optimised"]["total"]) * 100
+    if gain < cfg.get("optimiser", {}).get("min_gain_points", 0.5):
         chosen_name = "Current routine"
     # a day the owner edited in advance (week ahead) keeps their edit instead of being re-optimised
     pinned = load_overrides().get(tomorrow.isoformat())
@@ -244,10 +253,21 @@ def build_plan(ha, cfg, params, now=None, wx=None):
         results["Your edit"] = summary(p_vals, p_offs, ev(p_vals, p_offs))
         manual = {"at": pinned.get("at"), "values": p_vals, "previous": chosen_name, "pinned": True}
         chosen_name = "Your edit"
+    from . import ai as ai_mod                      # set by Hermes for this day (based on the Optimised plan)
+    air = ai_mod.load().get(tomorrow.isoformat())
+    if air:
+        a_vals = check_values(cfg, air["values"])
+        a_offs = [round(float(o)) for o in (air.get("offsets") or cur_offs)] if use_off else None
+        results["AI routine"] = dict(summary(a_vals, a_offs, ev(a_vals, a_offs)), reason=air.get("reason"), at=air.get("at"),
+                                     applied=air.get("applied", False))
+        if air.get("applied") and not pinned:
+            manual = {"at": air.get("applied_at") or air.get("at"), "values": a_vals, "previous": chosen_name, "by": "hermes",
+                      "reason": air.get("reason")}
+            chosen_name = "AI routine"
     chosen_vals, chosen_offs = results[chosen_name]["values"], results[chosen_name]["offsets"]
     tm = [(t, v) for t, v in fc if t.date() == tomorrow]
     compare = {}
-    for name in ("Current routine", "Steady comfort temp (battery covers gaps)", "Cosy windows only (floors off-peak)", "Optimised"):
+    for name in ("Current routine", "Steady comfort temp (battery covers gaps)", "Cosy windows only (floors off-peak)", "Steady low-flow", "Optimised"):
         rr = ev(results[name]["values"], results[name]["offsets"], trace=True)
         tr = rr["trace"][::4]
         compare[name] = {
@@ -314,7 +334,7 @@ def sim_context(cfg, plan):
     start = dt.datetime.fromisoformat(plan["start"])
     end = dt.datetime.combine(dt.date.fromisoformat(plan["for_date"]) + dt.timedelta(days=1), dt.time(4, 0))
     ctx = {"start_dt": start, "hours": (end - start).total_seconds() / 3600, "t_room0": plan["t_room0"],
-           "soc0_kwh": plan["soc0_kwh"], "tomorrow": dt.date.fromisoformat(plan["for_date"]), "terminal_ref_c": 19.5,
+           "soc0_kwh": plan["soc0_kwh"], "tomorrow": dt.date.fromisoformat(plan["for_date"]), "terminal_ref_c": cfg["comfort"].get("end_of_day_c", 19.5),
            "outdoor": data.series_fn(fc, None, params.get("outdoor_bias_c", 0.0))}
     fixed = [(b["from"], b["to"], b["temperature"]) for b in plan.get("fixed_today_tail", [])] or [(0, 24, 18.0)]
     return ctx, fixed, params, plan["strategies"]["Current routine"]["values"], None
@@ -412,7 +432,21 @@ def full_trace(cfg, plan, values, offsets, today_values=None, today_offsets=None
                           fixed_off=fixed_off)["trace"]
 
 
-def push_values(ha, cfg, plan, values, offsets=None, by="you", reason=None):
+EDITS = ("Your edit", "AI routine")
+
+
+def full_trace_for_date(cfg, plan, date_iso, values, offsets=None):
+    kind = day_kind(plan, date_iso)
+    if kind == "plan":
+        return full_trace(cfg, plan, values, offsets)
+    if kind == "today_tail":
+        return full_trace(cfg, plan, [b["temperature"] for b in plan["blocks_raw"]], plan_offsets(plan), values, offsets)
+    ctx, fixed, fixed_off, params, cur, _ = outlook_ctx(cfg, plan, date_iso)
+    return model.evaluate(cfg, params, ctx, fixed, values, trace=True, offsets=offsets if fixed_off is not None else None,
+                          fixed_off=fixed_off)["trace"]
+
+
+def push_values(ha, cfg, plan, values, offsets=None, by="you", reason=None, name="Your edit"):
     """Push a hand-edited set of setpoints (and offsets) for the plan's day, and record it in the plan."""
     if dt.date.fromisoformat(plan["for_date"]) < dt.datetime.now(LOCAL).date():
         raise ValueError("the latest plan is for %s, which has passed; re-run the model first" % plan["for_date"])
@@ -420,12 +454,14 @@ def push_values(ha, cfg, plan, values, offsets=None, by="you", reason=None):
     # blocks of the plan's day that have already ended (when the plan is for today) can't change
     check_unchanged(cfg, ended_blocks(cfg, dt.date.fromisoformat(plan["for_date"])), [b["temperature"] for b in plan["blocks_raw"]],
                     res["values"], plan_offsets(plan), res["offsets"])
-    previous = (plan.get("manual") or {}).get("previous") if plan["chosen"] == "Your edit" else plan["chosen"]
+    previous = (plan.get("manual") or {}).get("previous") if plan["chosen"] in EDITS else plan["chosen"]
     plan = dict(plan)
     plan["blocks"] = res["blocks"]
     plan["strategies"] = dict(plan["strategies"])
-    plan["strategies"]["Your edit"] = {"values": res["values"], "offsets": res["offsets"], **{k: res[k] for k in SUMMARY_KEYS}}
-    plan["chosen"] = "Your edit"
+    plan["strategies"][name] = {"values": res["values"], "offsets": res["offsets"], **{k: res[k] for k in SUMMARY_KEYS}}
+    if name == "AI routine":
+        plan["strategies"][name]["reason"] = reason
+    plan["chosen"] = name
     plan["saving_vs_current_gbp"] = round(plan["strategies"]["Current routine"]["total"] - res["total"], 3)
     before_v, before_o = [b["temperature"] for b in plan["blocks_raw"]], plan_offsets(plan)
     plan["blocks_raw"] = plan_blocks(cfg, res["values"], res["offsets"], raw=True)
@@ -441,7 +477,7 @@ def push_values(ha, cfg, plan, values, offsets=None, by="you", reason=None):
 def restore_plan(ha, cfg, plan, by="you"):
     """Undo a hand edit: push the strategy the planner had chosen before, and drop the edit."""
     prev = (plan.get("manual") or {}).get("previous")
-    if plan["chosen"] != "Your edit" or not prev or prev not in plan["strategies"]:
+    if plan["chosen"] not in EDITS or not prev or prev not in plan["strategies"]:
         raise ValueError("there is no hand edit to undo")
     plan = dict(plan)
     vals, offs = plan["strategies"][prev]["values"], plan["strategies"][prev].get("offsets")
@@ -505,10 +541,13 @@ def build_outlook(ha, cfg, params, wx, start, chosen_vals, cur_off=None, ocands=
         day = base + dt.timedelta(days=i)
         s_dt = dt.datetime.combine(day - dt.timedelta(days=1), dt.time(22, 0))
         try:
-            ctx, _ = make_ctx(ha, cfg, params, now=s_dt, wx=wx, room=19.8, soc=cfg["battery"]["reserve_kwh"] + 3)
+            ol = cfg.get("outlook") or {}
+            ctx, _ = make_ctx(ha, cfg, params, now=s_dt, wx=wx, room=ol.get("start_room_c", 19.8),
+                              soc=ol.get("start_battery_kwh", cfg["battery"]["reserve_kwh"] + 3))
             fixed = model.blocks_from_values(cfg, steady)
             fixed_off = model.blocks_from_values(cfg, offs0) if use_off else None
-            vals, offs, _ = model.optimise(cfg, params, ctx, fixed, [steady], passes=3, offsets=offs0, fixed_off=fixed_off,
+            slf = strategies(cfg, ctx, routine)["Steady low-flow"]
+            vals, offs, _ = model.optimise(cfg, params, ctx, fixed, [steady, slf], passes=3, offsets=offs0, fixed_off=fixed_off,
                                            tune_offsets=use_off, offset_cands=ocands, offset_starts=2)
             r = model.evaluate(cfg, params, ctx, fixed, vals, offsets=offs, fixed_off=fixed_off)
             cur = model.evaluate(cfg, params, ctx, fixed, routine, offsets=offs0, fixed_off=fixed_off)
@@ -584,8 +623,10 @@ def outlook_ctx(cfg, plan, date_iso):
     day = dt.date.fromisoformat(date_iso)
     start = dt.datetime.combine(day - dt.timedelta(days=1), dt.time(22, 0))
     end = dt.datetime.combine(day + dt.timedelta(days=1), dt.time(4, 0))
-    ctx = {"start_dt": start, "hours": (end - start).total_seconds() / 3600, "t_room0": 19.8,
-           "soc0_kwh": cfg["battery"]["reserve_kwh"] + 3, "tomorrow": day, "terminal_ref_c": 19.5,
+    ol = cfg.get("outlook") or {}
+    ctx = {"start_dt": start, "hours": (end - start).total_seconds() / 3600, "t_room0": ol.get("start_room_c", 19.8),
+           "soc0_kwh": max(cfg["battery"]["reserve_kwh"], ol.get("start_battery_kwh", cfg["battery"]["reserve_kwh"] + 3)),
+           "tomorrow": day, "terminal_ref_c": cfg["comfort"].get("end_of_day_c", 19.5),
            "outdoor": data.series_fn(wx, "t", params.get("outdoor_bias_c", 0.0)), "radiation": data.series_fn(wx, "rad")}
     steady = [cfg["comfort"]["target_c"]] * len(cfg["blocks"])
     fixed = model.blocks_from_values(cfg, steady)

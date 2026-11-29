@@ -25,6 +25,13 @@ DEFAULT_PARAMS = {
     # control the pump holds LWT = curve(outdoor) + offset while it runs.
     "lwc_a": 36.4,               # weather curve LWT at 0 C outdoor (assumption until fitted from LWT history)
     "lwc_b": -0.55,              # curve slope, K of LWT per K outdoor (assumption until fitted)
+    "terminal_cop": 4.0,
+    # Real heat pump behaviour that makes steady, low-flow running cheaper than setback-and-recover:
+    "cop_load_slope": 0.5,       # COP falls as the compressor works harder: x(1 + slope*(ref - load)), load = output/capacity
+    "cop_load_ref": 0.8,         # load at which your measured COP was taken (typical running under your routine; fitted)
+    "cop_lwt_scale": 1.0,        # how strongly water temperature affects COP, relative to Daikin's published curve (fitted)
+    "lwt_mod_c_per_k": 3.0,      # room modulation: water raised this much per °C the room is below its setpoint (assumption)
+    "lwt_mod_max_c": 5.0,        # ...up to this much (Daikin's modulation limit; assumption)         # COP used to value heat left in the house at the end of the window
     "k_emit_kw_per_k": 1.0,      # radiator output per K of (mean water - room); 1.0 reproduces the observed 04:00-15:00 warm-up (refit daily)
 }
 
@@ -57,10 +64,11 @@ DEFAULT_CONFIG = {
         "cosy": [[4, 7], [13, 16], [22, 24]],
         "peak": [[16, 19]],
         "rate_cosy": 0.140651, "rate_standard": 0.286808, "rate_peak": 0.430212,
+        "auto_detect": True,   # re-read the three rates from the Octopus rate history after each data run
     },
     # Anker Solix, managed in the Anker app (not HA): 2.5 kW each way. discharge_limit_entity (W) can be set
     # to re-read a live limit at plan time; left empty because the HA battery helpers are not in use.
-    "battery": {"capacity_kwh": 10.0, "reserve_kwh": 1.0, "max_kw": 2.5, "max_charge_kw": 2.5, "max_discharge_kw": 2.5,
+    "battery": {"enabled": True, "capacity_kwh": 10.0, "reserve_kwh": 1.0, "max_kw": 2.5, "max_charge_kw": 2.5, "max_discharge_kw": 2.5,
                 "rte": 0.90, "discharge_limit_entity": ""},
     "house_load_kw": 0.25,
     "comfort": {
@@ -69,6 +77,8 @@ DEFAULT_CONFIG = {
         "hard_floor_c": 19.0,      # heavy penalty below this while occupied and awake
         "sleep_floor_c": 17.5,
         "away_floor_c": 16.0,
+        "end_of_day_c": 19.5,      # heat left below this at the end of the window is charged for
+        "focus": 2,                # cost <-> comfort slider: 0 Max savings .. 2 Balanced .. 4 Max comfort
         "soft_penalty_gbp_per_kh": 0.15,
         "hard_penalty_gbp_per_kh": 0.60,
         "max_setpoint_c": 22.0,
@@ -83,12 +93,24 @@ DEFAULT_CONFIG = {
     # extra room temperatures shown on the dashboard (the thermostat room runs much warmer than the rest)
     "other_rooms": {"Hallway": "sensor.hallway_motion_hallway_temperature", "Landing": "sensor.landing_motion_upstairs_temperature"},
     "fire": {"weekdays": [5, 6], "from": 18.0, "to": 23.0, "extra_gain_kw": 1.0},
-    "optimiser": {"candidates": [x / 2 for x in range(32, 45)]},  # 16.0 .. 22.0 step 0.5
+    # setpoints tried run from comfort.min_setpoint_c to max_setpoint_c in setpoint_step; the planner only moves
+    # away from your routine if the optimised plan scores at least min_gain_points better (routine = 100)
+    "optimiser": {"setpoint_step": 0.5, "min_gain_points": 0.5, "passes": 4},
+    # "Steady low-flow": hold the house at a steady temperature with the water as cool as allowed (owner's finding:
+    # -10 offset, 19.5 overnight, 20 by day used far less energy than setback-and-recover)
+    "steady_low_flow": {"night_c": 19.5, "day_c": 20.0},
+    # week-ahead previews start each day at 22:00 the night before from these assumed values
+    "outlook": {"start_room_c": 19.8, "start_battery_kwh": 4.0},
+    # pinned model parameters (Settings page): these replace the daily fitted values
+    "param_overrides": {},
     "blocks": [[0, 4], [4, 7], [7, 13], [13, 16], [16, 19], [19, 22], [22, 24]],
     "push_hour": 22,
     # Plan the leaving-water offset alongside the room setpoint. The planner only writes it into the helper
     # (block data "lwt_offset"); an HA automation applies it. Range is also clipped to the entity's own min/max.
-    "lwt_offset": {"enabled": True, "min": -5, "max": 5, "step": 1, "write_cost_gbp": 0.01},
+    "lwt_offset": {"enabled": True, "min": -10, "max": 5, "step": 1, "write_cost_gbp": 0.01},
+    # limits on what Hermes may change on its own (see agent.py / ai.py)
+    "agent": {"max_adjustments_per_day": 8, "min_minutes_between": 20, "max_setpoint_change_c": 2.0,
+              "ai_max_deviation_c": 3.0, "webhook_url": "", "checkin_times": []},
     "publish_sensors": True,   # write sensor.heatplanner_* states into HA after each plan (read-only for HA, safe to disable)
 }
 
@@ -134,13 +156,23 @@ def lwt_curve(params, to):
     return min(55.0, max(25.0, params["lwc_a"] + params["lwc_b"] * to))
 
 
-def cop_lwt(params, to, lwt):
-    """COP at a given leaving water temperature. The HA-measured COP (collected at the normal curve) is
-    scaled by Daikin's published LWT sensitivity, so offsets move both halves of the blend."""
-    pub = cop_published(to, lwt)
-    meas = cop_measured(params, to) * pub / cop_published(to, lwt_curve(params, to))
+def load_factor(params, load):
+    """Part-load efficiency: an inverter heat pump is less efficient flat out than ticking over."""
+    if load is None:
+        return 1.0
+    f = 1 + params.get("cop_load_slope", 0.5) * (params.get("cop_load_ref", 0.8) - load)
+    return min(1.25, max(0.6, f))
+
+
+def cop_lwt(params, to, lwt, load=None):
+    """COP at a given leaving water temperature (and compressor load). The HA-measured COP (collected at the
+    normal curve) is scaled by Daikin's published LWT sensitivity (times cop_lwt_scale, fitted), so offsets move
+    both halves of the blend; then the part-load factor applies."""
+    ratio = (cop_published(to, lwt) / cop_published(to, lwt_curve(params, to))) ** params.get("cop_lwt_scale", 1.0)
+    pub = cop_published(to, lwt_curve(params, to)) * ratio
+    meas = cop_measured(params, to) * ratio
     b = params["cop_blend_published"]
-    return b * pub + (1 - b) * meas
+    return max(1.2, (b * pub + (1 - b) * meas) * load_factor(params, load))
 
 
 def emitter_max(params, lwt, t_room):
@@ -190,17 +222,35 @@ def comfort_class(cfg, date, hour):
     return "home"
 
 
+# Cost <-> comfort focus (Settings slider). Each level scales how much being cold counts, and moves the daytime
+# comfort lines so "comfort" levels keep you closer to your comfortable temperature. 2 = Balanced (as before).
+FOCUS_LEVELS = [
+    {"name": "Max savings", "mult": 0.25, "shift": -0.5},
+    {"name": "Lean savings", "mult": 0.5, "shift": -0.25},
+    {"name": "Balanced", "mult": 1.0, "shift": 0.0},
+    {"name": "Lean comfort", "mult": 2.0, "shift": 0.25},
+    {"name": "Max comfort", "mult": 4.0, "shift": 0.5},
+]
+
+
+def focus_level(cfg):
+    i = int(round(cfg["comfort"].get("focus", 2)))
+    return FOCUS_LEVELS[max(0, min(len(FOCUS_LEVELS) - 1, i))]
+
+
 def comfort_penalty(cfg, cls, temp, dt):
     c = cfg["comfort"]
+    f = focus_level(cfg)
     if cls == "sleep":
         d = max(0.0, c["sleep_floor_c"] - temp)
-        return c["hard_penalty_gbp_per_kh"] * d * dt
+        return f["mult"] * c["hard_penalty_gbp_per_kh"] * d * dt
     if cls == "away":
         d = max(0.0, c["away_floor_c"] - temp)
-        return c["hard_penalty_gbp_per_kh"] * d * dt
-    soft = max(0.0, c["soft_floor_c"] - temp)
-    hard = max(0.0, c["hard_floor_c"] - temp)
-    return (c["soft_penalty_gbp_per_kh"] * soft + c["hard_penalty_gbp_per_kh"] * hard) * dt
+        return f["mult"] * c["hard_penalty_gbp_per_kh"] * d * dt
+    soft_line = min(c["target_c"], c["soft_floor_c"] + f["shift"]) if f["shift"] > 0 else c["soft_floor_c"] + f["shift"]
+    soft = max(0.0, soft_line - temp)
+    hard = max(0.0, c["hard_floor_c"] + min(0.0, f["shift"]) - temp)
+    return f["mult"] * (c["soft_penalty_gbp_per_kh"] * soft + c["hard_penalty_gbp_per_kh"] * hard) * dt
 
 
 # ------------------------------------------------------------------ simulation
@@ -210,6 +260,37 @@ def target_for(blocks, hour):
         if a <= h < b:
             return t
     return blocks[-1][2]
+
+
+def _precompute(cfg, params, ctx, steps):
+    """Per-step values that don't depend on the setpoints (weather, gains, tariff, occupancy, COP at the curve).
+    Cached on the ctx so an optimiser trying thousands of plans computes them once."""
+    import datetime as dt_
+    c = ctx.get("_pre")
+    if c and c[0] is cfg and c[1] is params and c[2] == steps:
+        return c[3]
+    start = ctx["start_dt"]
+    fire = cfg["fire"]
+    g0 = params["gains_kw"]
+    b = params["cop_blend_published"]
+    rows = []
+    for i in range(steps):
+        now = start + dt_.timedelta(hours=i * DT)
+        hour = now.hour + now.minute / 60.0
+        dayk = 0 if now.date() == start.date() else 1 if now.date() == ctx["tomorrow"] else 2
+        to = ctx["outdoor"](now)
+        gains = g0
+        if "radiation" in ctx:
+            gains = max(0.0, gains + params.get("gains_solar", 0.0) * (ctx["radiation"](now) - params.get("rad_ref_kw_m2", 0.04)))
+        if now.weekday() in fire["weekdays"] and fire["from"] <= hour < fire["to"] and day_status(cfg, now.date()) != "away_all":
+            gains += fire["extra_gain_kw"]
+        rate, slot = rate_at(cfg, hour)
+        curve = lwt_curve(params, to)
+        pub_c = cop_published(to, curve)
+        mix_c = b * pub_c + (1 - b) * cop_measured(params, to)
+        rows.append((now, hour, dayk, to, gains, rate, slot, comfort_class(cfg, now.date(), hour), qmax(params, to), curve, pub_c, mix_c))
+    ctx["_pre"] = (cfg, params, steps, rows)
+    return rows
 
 
 def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
@@ -226,6 +307,7 @@ def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
     steps = int(round(ctx["hours"] / DT))
     t_room = ctx["t_room0"]
     bat = cfg["battery"]
+    use_battery = use_battery and bat.get("enabled", True)
     soc = ctx["soc0_kwh"] if use_battery else 0.0
     soc_start = soc
     eta = math.sqrt(bat["rte"])
@@ -243,44 +325,47 @@ def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
     rows = []
     cosy_rate = cfg["tariff"]["rate_cosy"]
     wc = plan.get("day_off") is not None
+    pre = _precompute(cfg, params, ctx, steps)
+    b_pub = params["cop_blend_published"]
+    lscale = params.get("cop_lwt_scale", 1.0)
     for i in range(steps):
-        now = start + dt_.timedelta(hours=i * DT)
-        hour = now.hour + now.minute / 60.0
+        now, hour, dayk, to, gains, rate, slot, cls, qmx, curve, pub_c, mix_c = pre[i]
         # which schedule applies: the start day's fixed tail, then the planned day
-        if now.date() == ctx["start_dt"].date():
+        if dayk == 0:
             tgt = target_for(plan["fixed"], hour)
-        elif now.date() == ctx["tomorrow"]:
+        elif dayk == 1:
             tgt = target_for(plan["day"], hour)
         else:  # day after tomorrow: assume tomorrow's late-night setpoint continues until the horizon end
             tgt = plan["day"][-1][2]
-        to = ctx["outdoor"](now)
-        gains = g0
-        if "radiation" in ctx:
-            gains = max(0.0, gains + params.get("gains_solar", 0.0) * (ctx["radiation"](now) - params.get("rad_ref_kw_m2", 0.04)))
-        if now.weekday() in fire["weekdays"] and fire["from"] <= hour < fire["to"] and day_status(cfg, now.date()) != "away_all":
-            gains += fire["extra_gain_kw"]
         q = 0.0
         off = lwt = None
         if wc:
-            if now.date() == ctx["start_dt"].date():
+            if dayk == 0:
                 off = target_for(plan["fixed_off"], hour)
-            elif now.date() == ctx["tomorrow"]:
+            elif dayk == 1:
                 off = target_for(plan["day_off"], hour)
             else:
                 off = plan["day_off"][-1][2]
-            lwt = min(55.0, max(22.0, lwt_curve(params, to) + off))
+            # room modulation: the Daikin raises the water when the room is behind its setpoint, so a low offset
+            # still recovers, but recovery runs hotter (and so less efficiently)
+            mod = min(params.get("lwt_mod_max_c", 5.0), params.get("lwt_mod_c_per_k", 3.0) * max(0.0, tgt - t_room))
+            lwt = min(55.0, max(20.0, curve + off + mod))
         if t_room < tgt:
             need = (tgt - t_room) * c / DT + ua * (t_room - to) - gains
-            q = min(max(need, 0.0), qmax(params, to))
+            q = min(max(need, 0.0), qmx)
             if wc:
                 q = min(q, emitter_max(params, lwt, t_room))
         if q > 0:
-            el = q / (cop_lwt(params, to, lwt) if wc else cop(params, to, q))
+            if wc:   # = cop_lwt(params, to, lwt, q / qmx), with the per-step parts precomputed
+                ratio = (cop_published(to, lwt) / pub_c) ** lscale
+                el = q / max(1.2, mix_c * ratio * load_factor(params, q / qmx))
+            else:
+                el = q / cop(params, to, q)
         else:
             el = 0.0
         t_room += DT / c * (q + gains - ua * (t_room - to))
         # ---- electricity & battery
-        rate, slot = rate_at(cfg, hour)
+
         load = house + el
         grid = load
         if use_battery:
@@ -298,7 +383,7 @@ def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
         cost_slot[slot] += grid * DT * rate
         kwh_hp += el * DT
         kwh_by_slot[slot] += el * DT
-        cls = comfort_class(cfg, now.date(), hour)
+
         pen += comfort_penalty(cfg, cls, t_room, DT)
         tmin = min(tmin, t_room) if cls != "sleep" else tmin
         if cls == "home" and t_room < soft_floor - 0.1:
@@ -310,7 +395,7 @@ def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
                          "off": off, "lwt": None if lwt is None else round(lwt, 1)})
     # terminal value: leftover battery energy and thermal state, valued at the cosy price
     batt_value = (soc - soc_start) * cosy_rate / eta if use_battery else 0.0
-    cop_ref = 4.0
+    cop_ref = params.get("terminal_cop", 4.0) or 4.0
     ref = ctx.get("terminal_ref_c", 19.5)
     # charge for ending the window colder than ref (that heat must be bought back), but give no credit for
     # ending warmer: a fixed-COP credit made "overheat at 22:00-24:00" look profitable once real COP beat it
@@ -343,6 +428,17 @@ def evaluate(cfg, params, ctx, fixed, values, use_battery=True, trace=False, off
     return simulate(cfg, params, plan, ctx, use_battery, trace)
 
 
+def setpoint_candidates(cfg):
+    c, st = cfg["comfort"], cfg.get("optimiser", {}).get("setpoint_step", 0.5) or 0.5
+    if cfg.get("optimiser", {}).get("candidates"):        # legacy explicit list
+        return [v for v in cfg["optimiser"]["candidates"] if c["min_setpoint_c"] <= v <= c["max_setpoint_c"]]
+    out, v = [], c["min_setpoint_c"]
+    while v <= c["max_setpoint_c"] + 1e-9:
+        out.append(round(v, 2))
+        v += st
+    return out
+
+
 def offset_candidates(cfg, lo=None, hi=None):
     o = cfg.get("lwt_offset", {})
     a, b, st = o.get("min", -5), o.get("max", 5), o.get("step", 1) or 1
@@ -366,7 +462,7 @@ def optimise(cfg, params, ctx, fixed, starts, use_battery=True, passes=4, offset
     "stick" to the last value wherever the offset barely matters): it also starts from several uniform offsets,
     and besides single-block moves it tries moving a whole run of consecutive blocks at once, which costs one
     write instead of two and so isn't blocked by the write price."""
-    cands = cfg["optimiser"]["candidates"]
+    cands = setpoint_candidates(cfg)
     ocands = offset_cands if offset_cands is not None else offset_candidates(cfg)
     n = len(cfg["blocks"])
     ev = lambda v, o: evaluate(cfg, params, ctx, fixed, v, use_battery, offsets=o, fixed_off=fixed_off)["total"]

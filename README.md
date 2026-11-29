@@ -55,7 +55,8 @@ into Cosy, Standard and Peak, with its cost at your rates. `grid_power` (W, posi
 appears as a live chip.
 
 ### Settings
-The **Settings** page (desktop nav, or More on phones) exposes about 75 factors in groups:
+Settings is its own page: the gear button in the header (or `#settings`, the desktop nav, or More on phones)
+replaces the dashboard with the settings, and **← Back to dashboard** returns. It exposes about 80 factors in groups:
 - comfort floors and how much being cold "costs";
 - your day: sleep, out-of-the-house hours, log fire, house load;
 - tariff prices and windows, and automatic price detection;
@@ -105,7 +106,7 @@ now picks an offset per block as well as a setpoint:
 * **Higher offset:** faster heating, worse COP.
 * The optimiser tunes setpoints first, then setpoints and offsets together. Each offset change is
   priced (`write_cost_gbp`, default 1p) so it doesn't flip for nothing.
-* The range is `lwt_offset.min/max` in config (default −5 to +5), clipped to the entity's own limits.
+* The range is `lwt_offset.min/max` in config (default −10 to +5), clipped to the entity's own limits.
 * Offsets are written into the helper as block data (`{temperature, lwt_offset}`).
   `deploy/ha/planner_offset_to_daikin.yaml` applies them to `climate.altherma_leaving_water_offset`,
   with the same Daikin-budget guards as the setpoint automation.
@@ -120,6 +121,40 @@ sensitivity, so offsets move both halves of the COP blend.
 Also changed: the end-of-window "heat left in the house" term now only charges for ending colder
 than 19.5 °C. It gives no credit for ending warmer, which had made overheating at 22:00–24:00 look
 profitable.
+
+### Steady low-flow (cost first)
+
+In late November the owner found that offset −10 all day, with 19.5 °C overnight and 20 °C by day,
+used far less electricity than the routine of heating hard into warm-up blocks. The old model couldn't
+see that. It had the pump always at the curve and a fixed COP per outside temperature, so a low offset
+only looked like "less heat output" and the room fell short. Two physics changes fix that:
+
+* **Room modulation:** the Daikin raises the water above the curve while the room is under its setpoint:
+  `LWT = curve(outside) + offset + min(lwt_mod_max_c, lwt_mod_c_per_k × (setpoint − room))`, defaults 3 °C
+  per K up to +5 °C. A steady setpoint near the room temperature keeps that boost near zero, so the water
+  stays cool. A big step (18° → 20.5°) gives hot water and poor COP for hours.
+* **Part-load COP:** `COP × (1 + cop_load_slope × (cop_load_ref − load))`, clamped to ×0.6…×1.25, where
+  load is the heat asked for ÷ capacity. Defaults are slope 0.5 and reference 0.8 (your measured COP was
+  logged mostly during bursty full-load running). Gentle continuous running scores better than bursts.
+
+`learn.py` fits `cop_load_slope`, `cop_load_ref` and `cop_lwt_scale` nightly from HA COP against load and
+water temperature, once there are 60+ hours with enough spread. Until then the defaults stand. The
+defaults are an assumption tuned to match your week, not yet a fit.
+
+A new **Steady low-flow** strategy (`steady_low_flow.night_c` / `day_c`, offset at the range minimum) is
+always compared, and the optimiser also starts from it. On the demo data (cold late-November weather):
+
+| | Electricity | Pump kWh | Time below comfort | Score |
+|---|---|---|---|---|
+| Your routine | £3.94 | 19.3 | 9.0 h | 100 |
+| Steady low-flow (−10, 19.5/20) | £3.34 | 14.6 | 0.2 h | ~149 |
+| Optimised at Balanced | same as Steady low-flow | | | |
+
+That's 15% cheaper and warmer. At Balanced the optimiser already picks it. Max/Lean savings trade some
+comfort for more.
+
+Planning is also about 8× faster: weather, tariff, occupancy and COP-at-the-curve are computed once per
+plan instead of once per candidate (a demo plan build went from 77 s to 10 s).
 
 ## Battery and other entities
 

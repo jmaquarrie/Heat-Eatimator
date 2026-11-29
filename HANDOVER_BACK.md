@@ -224,6 +224,21 @@ old code).
 - The Hermes limits' defaults moved into `model.DEFAULT_CONFIG["agent"]`, so the Settings page shows them.
   `agent.ai_max_deviation_c` defaults to 3 °C.
 
+## Update 29 Nov: cost-first physics, Steady low-flow, Settings as its own page
+- `model.simulate` (weather-compensation mode) now adds room modulation to the water temperature
+  (`lwt_mod_c_per_k` 3, `lwt_mod_max_c` 5) and a part-load COP factor (`cop_load_slope` 0.5, `cop_load_ref` 0.8,
+  `cop_lwt_scale` 1.0). `learn.py` fits the three COP terms nightly when there are 60+ usable hours.
+- Offset range default is now −10…+5 (`lwt_offset.min`). On the server, check that `config.json` doesn't
+  still pin −5, and that `climate.altherma_leaving_water_offset` allows −10 (the planner clips to the entity's
+  limits anyway).
+- New strategy "Steady low-flow" (`steady_low_flow.night_c` 19.5 / `day_c` 20, offset at the minimum). It is
+  compared each night and used as an optimiser start. See README → "Steady low-flow".
+- `simulate` caches per-step weather, tariff, occupancy and COP values on the ctx (`ctx["_pre"]`), so plan builds
+  are about 8× faster. If code changes `params` or `cfg` in place between simulations on the same ctx, build a new
+  ctx (the cache is keyed on object identity).
+- Settings is now a separate page (`body[data-page="settings"]`), opened from the header gear, the nav or
+  `#settings`.
+
 ## 4. What the owner still has to do in HA
 1. Review and paste `deploy/ha/planner_to_thermostat.yaml` (setpoint → `climate.altherma_room_temperature`).
 2. Review and paste `deploy/ha/planner_offset_to_daikin.yaml` (lwt_offset → `climate.altherma_leaving_water_offset`).

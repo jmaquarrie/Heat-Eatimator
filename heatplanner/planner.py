@@ -163,8 +163,12 @@ def strategies(cfg, ctx, current_vals):
     for (a, b), v in zip(cfg["blocks"], current_vals):
         in_cosy = any(x <= a < y for x, y in cfg["tariff"]["cosy"])
         cosy_only.append(v if in_cosy else cfg["comfort"]["min_setpoint_c"])
+    slf = cfg.get("steady_low_flow") or {}
+    o = cfg["occupancy"]
+    asleep = lambda a, b: (a + b) / 2 >= o["sleep_from"] or (a + b) / 2 < o["sleep_to"]   # block midpoint in the sleep window
+    low_flow = [slf.get("night_c", 19.5) if asleep(a, b) else slf.get("day_c", 20.0) for a, b in cfg["blocks"]]
     return {"Current routine": current_vals, "Steady comfort temp (battery covers gaps)": steady,
-            "Cosy windows only (floors off-peak)": cosy_only}
+            "Cosy windows only (floors off-peak)": cosy_only, "Steady low-flow": low_flow}
 
 
 def battery_limits(ha, cfg):
@@ -213,15 +217,17 @@ def build_plan(ha, cfg, params, now=None, wx=None):
         return {"values": vals, "offsets": offs, **{k: r[k] for k in SUMMARY_KEYS}}
 
     strat = strategies(cfg, ctx, current)
+    low_offs = [ocands[0]] * len(cfg["blocks"]) if use_off and ocands else cur_offs   # coolest water allowed
     results = {}
     for name, vals in strat.items():
-        results[name] = summary(vals, cur_offs, ev(vals, cur_offs))
+        offs = low_offs if name == "Steady low-flow" else cur_offs
+        results[name] = summary(vals, offs, ev(vals, offs))
     # 1) setpoints only (offset left where it is), 2) then setpoints and offsets together
     passes = cfg.get("optimiser", {}).get("passes", 4)
     sp_vals, _, _ = model.optimise(cfg, params, ctx, fixed, list(strat.values()), offsets=cur_offs, fixed_off=fixed_off, passes=passes)
     if use_off:
-        best_vals, best_offs, _ = model.optimise(cfg, params, ctx, fixed, [sp_vals], offsets=cur_offs, fixed_off=fixed_off,
-                                                 tune_offsets=True, offset_cands=ocands, passes=passes)
+        best_vals, best_offs, _ = model.optimise(cfg, params, ctx, fixed, [sp_vals, strat["Steady low-flow"]], offsets=cur_offs,
+                                                 fixed_off=fixed_off, tune_offsets=True, offset_cands=ocands, passes=passes)
         results["Setpoints only (offset unchanged, for reference)"] = summary(sp_vals, cur_offs, ev(sp_vals, cur_offs))
     else:
         best_vals, best_offs = sp_vals, None
@@ -261,7 +267,7 @@ def build_plan(ha, cfg, params, now=None, wx=None):
     chosen_vals, chosen_offs = results[chosen_name]["values"], results[chosen_name]["offsets"]
     tm = [(t, v) for t, v in fc if t.date() == tomorrow]
     compare = {}
-    for name in ("Current routine", "Steady comfort temp (battery covers gaps)", "Cosy windows only (floors off-peak)", "Optimised"):
+    for name in ("Current routine", "Steady comfort temp (battery covers gaps)", "Cosy windows only (floors off-peak)", "Steady low-flow", "Optimised"):
         rr = ev(results[name]["values"], results[name]["offsets"], trace=True)
         tr = rr["trace"][::4]
         compare[name] = {
@@ -540,7 +546,8 @@ def build_outlook(ha, cfg, params, wx, start, chosen_vals, cur_off=None, ocands=
                               soc=ol.get("start_battery_kwh", cfg["battery"]["reserve_kwh"] + 3))
             fixed = model.blocks_from_values(cfg, steady)
             fixed_off = model.blocks_from_values(cfg, offs0) if use_off else None
-            vals, offs, _ = model.optimise(cfg, params, ctx, fixed, [steady], passes=3, offsets=offs0, fixed_off=fixed_off,
+            slf = strategies(cfg, ctx, routine)["Steady low-flow"]
+            vals, offs, _ = model.optimise(cfg, params, ctx, fixed, [steady, slf], passes=3, offsets=offs0, fixed_off=fixed_off,
                                            tune_offsets=use_off, offset_cands=ocands, offset_starts=2)
             r = model.evaluate(cfg, params, ctx, fixed, vals, offsets=offs, fixed_off=fixed_off)
             cur = model.evaluate(cfg, params, ctx, fixed, routine, offsets=offs0, fixed_off=fixed_off)

@@ -13,14 +13,16 @@ const NAMES = {
   "Cosy windows only (floors off-peak)": "Cosy windows only",
   "Your edit": "Your edit",
   "AI routine": "AI routine",
+  "Steady low-flow": "Steady low-flow",
 };
 // colour follows the entity everywhere on the page
 const COLOR = {
   "AI routine": "var(--ai)",
+  "Steady low-flow": "var(--s5)",
   "Optimised": "var(--plan)", "Your edit": "var(--edit)", "Steady comfort temp (battery covers gaps)": "var(--s3)",
   "Cosy windows only (floors off-peak)": "var(--s4)", "Current routine": "var(--muted)",
 };
-const ORDER = ["AI routine", "Optimised", "Current routine", "Steady comfort temp (battery covers gaps)", "Cosy windows only (floors off-peak)", "Your edit"];
+const ORDER = ["AI routine", "Optimised", "Steady low-flow", "Current routine", "Steady comfort temp (battery covers gaps)", "Cosy windows only (floors off-peak)", "Your edit"];
 const TABS = ["now", "plan", "week", "home", "more"];
 const MOBILE = () => matchMedia("(max-width: 759px)").matches;
 
@@ -1242,10 +1244,24 @@ function wireTheme() {
     if (S.plan) render();
   };
 }
+/* ---- Settings is its own page (#settings): only the settings section shows ---- */
+function settingsPage(on) {
+  document.body.dataset.page = on ? "settings" : "";
+  $("#settings-btn").setAttribute("aria-pressed", on ? "true" : "false");
+  if (on) { scrollTo(0, 0); if (!SET.data) loadSettings(); }
+  else if (S.plan) requestAnimationFrame(drawCharts);
+}
 function wireTabs() {
-  document.querySelectorAll(".tabbar button").forEach((b) => b.addEventListener("click", () => { history.replaceState(null, "", "#" + b.dataset.go); setTab(b.dataset.go); }));
-  document.querySelectorAll(".nav a").forEach((a) => a.addEventListener("click", () => setTab(tabForHash(a.getAttribute("href")) || "now", false)));
-  addEventListener("hashchange", () => { const t = tabForHash(location.hash); if (t) setTab(t, false); });
+  $("#settings-btn").onclick = () => { if (document.body.dataset.page === "settings") { history.replaceState(null, "", "#now"); settingsPage(false); } else { location.hash = "settings"; } };
+  $("#set-back").onclick = () => { history.replaceState(null, "", "#now"); settingsPage(false); };
+  document.querySelectorAll(".tabbar button").forEach((b) => b.addEventListener("click", () => { settingsPage(false); history.replaceState(null, "", "#" + b.dataset.go); setTab(b.dataset.go); }));
+  document.querySelectorAll(".nav a").forEach((a) => a.addEventListener("click", () => { if (a.getAttribute("href") !== "#settings") { settingsPage(false); setTab(tabForHash(a.getAttribute("href")) || "now", false); } }));
+  addEventListener("hashchange", () => {
+    if (location.hash === "#settings") return settingsPage(true);
+    settingsPage(false);
+    const t = tabForHash(location.hash); if (t) setTab(t, false);
+  });
+  if (location.hash === "#settings") settingsPage(true);
   $("#score-fold").addEventListener("toggle", () => renderBreakdown());
   setTab(tabForHash(location.hash) || "now", false);
 }

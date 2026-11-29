@@ -31,7 +31,7 @@ files or git.
 | POST | `/api/agent/message` | `{"text":"…", "kind":"message"\|"update", "title":"…", "read_upto":<id>}`: reply in chat, or post a written update that isn't tied to an adjustment. |
 
 The seven values always follow the planner's blocks: 00–04, 04–07, 07–13, 13–16, 16–19, 19–22, 22–24.
-Setpoints are °C in 0.5 steps (16–22). Offsets are whole °C within the configured range (default −5…+5).
+Setpoints are °C in 0.5 steps (16–22). Offsets are whole °C within the configured range (default −10…+5).
 Blocks that have already ended must be sent unchanged; the API refuses otherwise.
 
 ### `GET /api/agent/state` returns

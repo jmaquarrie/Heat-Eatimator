@@ -201,6 +201,37 @@ def fit(rows):
                 notes.append("radiator-output fit rejected (k=%.2f); kept prior" % k)
     else:
         notes.append("only %d running half-hours with LWT data; weather curve and radiator output kept at prior" % len(run))
+    # ---- how COP depends on compressor load and water temperature (from the HA-measured COP)
+    pts = []
+    for r in run:
+        cop = r.get("cop")
+        if not cop or not 1.5 < cop < 7.5 or (r.get("heat_kwh") or 0) <= 0.05:
+            continue
+        load = r["heat_kwh"] * 2 * cop / r["heating"] / model.qmax(new, r["outdoor"])
+        if not 0.05 < load < 1.3:
+            continue
+        rel = cop / model.cop_measured(new, r["outdoor"])
+        pts.append((load, r["lwt"] - model.lwt_curve(new, r["outdoor"]), rel))
+    info["cop_rows"] = len(pts)
+    if len(pts) >= 60:
+        loads = [p[0] for p in pts]
+        new["cop_load_ref"] = round(blend(PRIOR["cop_load_ref"], st.median(loads), min(0.8, len(pts) / 300)), 3)
+        if st.pstdev(loads) > 0.08 and st.pstdev([p[1] for p in pts]) > 1.0:
+            f = ols2(loads, [p[1] for p in pts], [p[2] for p in pts])
+            if f:
+                a, d_load, e_lwt, r2 = f
+                slope = -d_load                                   # COP change per unit load
+                sens = -0.117 / max(2.0, model.cop_published(5, model.lwt_curve(new, 5)))   # published relative change per K
+                scale = e_lwt / sens if sens else 1.0
+                w = min(0.7, len(pts) / 400)
+                if 0 <= slope <= 1.2:
+                    new["cop_load_slope"] = round(blend(PRIOR["cop_load_slope"], slope, w), 3)
+                if 0.3 <= scale <= 3:
+                    new["cop_lwt_scale"] = round(blend(PRIOR["cop_lwt_scale"], scale, w), 3)
+                notes.append("COP vs load and water temperature fitted from %d running half-hours (load slope %.2f, water-temperature effect x%.2f of Daikin's, r2 %.2f)"
+                             % (len(pts), slope, scale, r2))
+        else:
+            notes.append("not enough spread in load or water temperature yet to fit how COP depends on them; using defaults")
     return new, notes, info
 
 
@@ -286,7 +317,7 @@ def run_learn(cfg, ha=None):
     hist = prev.get("history", [])
     hist.append({"at": dt.datetime.now(LOCAL).isoformat(timespec="seconds"), "accepted": accepted,
                  "params": {k: new[k] for k in ("ua_kw_per_k", "gains_kw", "gains_solar", "c_kwh_per_k", "outdoor_bias_c",
-                                                 "lwc_a", "lwc_b", "k_emit_kw_per_k")},
+                                                 "lwc_a", "lwc_b", "k_emit_kw_per_k", "cop_load_slope", "cop_load_ref", "cop_lwt_scale")},
                  "mae_kwh_prev": so, "mae_kwh_new": sn, "days_used": info["days_used"]})
     data.save_json("params.json", {"params": new, "fitted_at": hist[-1]["at"], "info": info, "notes": notes,
                                    "backtest": backtest(cfg, new, rows), "history": hist[-60:]})

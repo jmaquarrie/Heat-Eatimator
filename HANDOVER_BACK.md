@@ -279,6 +279,24 @@ old code).
 5. **Hermes adjustments:** `/api/agent/adjust` follows the Cosy-rises rule unless it is sent `override_cosy_rule: true`,
    and `/api/agent/suggest` never proposes a raise outside Cosy.
 
+## Update 30 Nov (evening): model refit against the owner's 20-day export
+Backtest on 25–29 Nov, using the setpoints actually in force (28–29: the owner's manual 19.5/20 at −10):
+- Before: 66 kWh predicted vs 93 measured, MAE 5.4 kWh/day.
+- After the changes below: 81 vs 93, MAE 3.5.
+
+Changes:
+- **Running water temperature:** it sits about 9 °C above the default curve (`lwt − curve = 9.2 + 0.90 × offset`), so the
+  model's LWT at −10 was ~25 °C where the pump really ran ~34 °C, and the COP was far too high. The weather-curve
+  slope fit is too noisy (r² 0.05), so `learn.py` now fits the curve's level with the prior slope instead of giving up.
+- **COP vs water temperature:** HA COP falls 0.06 per °C, about 0.44× Daikin's published sensitivity. The existing
+  `cop_lwt_scale` fit picks this up.
+- **`setpoint_overshoot_c`** (default 0.3, new Settings field): the room ran 0.3–1.2 °C above setpoint. It's fitted from
+  the recorded pump setpoint (room − setpoint while cycling, after 2 h of steady setpoint).
+- **Pump setpoint recorded:** `data.py` now records the pump's real setpoint (`setpoint`, from the climate entity's
+  `temperature` attribute). `entities.target` (`sensor.heat_pump_scheduled_target`) turned out to be the old Onecta
+  schedule, so backtests were using the wrong setpoints. Backtests prefer `setpoint`.
+- **`house_cost`** is now the cost of a house-only run (same battery rules, no heat pump); `heating_cost` = grid − house.
+
 ## 4. What the owner still has to do in HA
 1. Review and paste `deploy/ha/planner_to_thermostat.yaml` (setpoint → `climate.altherma_room_temperature`).
 2. Review and paste `deploy/ha/planner_offset_to_daikin.yaml` (lwt_offset → `climate.altherma_leaving_water_offset`).

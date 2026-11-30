@@ -231,6 +231,12 @@ def collect(ha, cfg, days=14):
             offs = _series(ha.history_attr(e["lwt_offset"], start.isoformat(), end.isoformat(), "temperature"))
         except Exception:
             offs = []
+    sps = []
+    if e.get("climate"):
+        try:   # the setpoint the pump really had (the thermostat's target), so learning and backtests use what ran
+            sps = _series(ha.history_attr(e["climate"], start.isoformat(), end.isoformat(), "temperature"))
+        except Exception:
+            sps = []
     gridkwh = None
     if e.get("grid_import_kwh"):
         try:
@@ -255,6 +261,7 @@ def collect(ha, cfg, days=14):
         row["water_kwh"] = water[g]
         row["grid_kwh"] = None if gridkwh is None else round(gridkwh[g], 4)
         row["lwt_offset"] = _mean_over(offs, g, g2) if offs else None
+        row["setpoint"] = _mean_over(sps, g, g2) if sps else None
         for k in ("battery_soc", "battery_charge_w", "battery_discharge_w"):
             row[k] = _mean_over(raw[k], g, g2) if raw[k] else None
         row["heating"] = None if onfrac is None else onfrac[g]

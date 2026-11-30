@@ -30,6 +30,7 @@ DEFAULT_PARAMS = {
     "cop_load_slope": 0.5,       # COP falls as the compressor works harder: x(1 + slope*(ref - load)), load = output/capacity
     "cop_load_ref": 0.8,         # load at which your measured COP was taken (typical running under your routine; fitted)
     "cop_lwt_scale": 1.0,        # how strongly water temperature affects COP, relative to Daikin's published curve (fitted)
+    "setpoint_overshoot_c": 0.3,  # the pump holds the room this far above its setpoint (fitted from the recorded setpoint)
     "lwt_mod_c_per_k": 3.0,      # room modulation: water raised this much per °C the room is below its setpoint (assumption)
     "lwt_mod_max_c": 5.0,        # ...up to this much (Daikin's modulation limit; assumption)         # COP used to value heat left in the house at the end of the window
     "k_emit_kw_per_k": 1.0,      # radiator output per K of (mean water - room); 1.0 reproduces the observed 04:00-15:00 warm-up (refit daily)
@@ -316,7 +317,8 @@ def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
     house = cfg["house_load_kw"]
     fire = cfg["fire"]
     grid_cost = 0.0
-    house_cost = 0.0   # share of grid_cost from the house's base load (the same for every plan); the rest is heating
+    house_cost = 0.0   # what the house alone would cost (same battery rules, no heat pump): the same for every plan
+    soc_h = soc        # the battery in that house-only run
     kwh_hp = 0.0
     kwh_by_slot = {"cosy": 0.0, "standard": 0.0, "peak": 0.0}
     pen = 0.0
@@ -330,6 +332,7 @@ def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
     pre = _precompute(cfg, params, ctx, steps)
     b_pub = params["cop_blend_published"]
     lscale = params.get("cop_lwt_scale", 1.0)
+    over = params.get("setpoint_overshoot_c", 0.0)
     for i in range(steps):
         now, hour, dayk, to, gains, rate, slot, cls, qmx, curve, pub_c, mix_c = pre[i]
         # which schedule applies: the start day's fixed tail, then the planned day
@@ -341,6 +344,7 @@ def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
             tgt = plan["day"][-1][2]
         q = 0.0
         off = lwt = None
+        tgt_h = tgt + over   # the pump heats to a little above the setpoint (thermostat hysteresis / minimum output)
         if wc:
             if dayk == 0:
                 off = target_for(plan["fixed_off"], hour)
@@ -350,10 +354,10 @@ def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
                 off = plan["day_off"][-1][2]
             # room modulation: the Daikin raises the water when the room is behind its setpoint, so a low offset
             # still recovers, but recovery runs hotter (and so less efficiently)
-            mod = min(params.get("lwt_mod_max_c", 5.0), params.get("lwt_mod_c_per_k", 3.0) * max(0.0, tgt - t_room))
+            mod = min(params.get("lwt_mod_max_c", 5.0), params.get("lwt_mod_c_per_k", 3.0) * max(0.0, tgt_h - t_room))
             lwt = min(55.0, max(20.0, curve + off + mod))
-        if t_room < tgt:
-            need = (tgt - t_room) * c / DT + ua * (t_room - to) - gains
+        if t_room < tgt_h:
+            need = (tgt_h - t_room) * c / DT + ua * (t_room - to) - gains
             q = min(max(need, 0.0), qmx)
             if wc:
                 q = min(q, emitter_max(params, lwt, t_room))
@@ -382,8 +386,17 @@ def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
                 soc -= d / eta
                 grid = (load * DT - d) / DT
         grid_cost += grid * DT * rate
-        if load > 0:
-            house_cost += grid * DT * rate * house / load
+        grid_h = house
+        if use_battery:   # house-only run, so heating cost = the extra the heat pump adds (battery effects included)
+            if slot == "cosy":
+                chg = min(bat.get("max_charge_kw", bat["max_kw"]) * DT, (bat["capacity_kwh"] - soc_h) / eta)
+                soc_h += chg * eta
+                grid_h = house + chg / DT
+            else:
+                d = min(house * DT, bat.get("max_discharge_kw", bat["max_kw"]) * DT, max(0.0, soc_h - bat["reserve_kwh"]) * eta)
+                soc_h -= d / eta
+                grid_h = (house * DT - d) / DT
+        house_cost += grid_h * DT * rate
         cost_slot[slot] += grid * DT * rate
         kwh_hp += el * DT
         kwh_by_slot[slot] += el * DT

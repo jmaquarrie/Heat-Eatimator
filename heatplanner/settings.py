@@ -66,6 +66,7 @@ SECTIONS = [
         ("params.lwc_a", "num", "Weather curve: water at 0 °C outside", "°C", 20, 55, 0.1, "Fitted from your water temperature history."),
         ("params.lwc_b", "num", "Weather curve: slope", "°C per °C", -2, 0, 0.01, "How much hotter the water runs per degree colder outside (negative)."),
         ("params.k_emit_kw_per_k", "num", "Radiator output", "kW per °C", 0.1, 4, 0.01, "Heat the radiators give per degree of water above room temperature. Lower makes cool water slower to heat the house."),
+        ("params.setpoint_overshoot_c", "num", "Room held above setpoint", "°C", 0, 1.5, 0.05, "How far above its setpoint the pump keeps the room (thermostat hysteresis and minimum output). Fitted from the recorded pump setpoint once there's enough of it; your data suggests about 0.3-0.5."),
         ("params.lwt_mod_c_per_k", "num", "Room modulation", "°C per °C", 0, 10, 0.5, "How much the Daikin raises the water for each degree the room is below its setpoint."),
         ("params.lwt_mod_max_c", "num", "Room modulation limit", "°C", 0, 10, 0.5, "The most it raises the water this way."),
         ("steady_low_flow.night_c", "num", "Steady low-flow: overnight setpoint", "°C", 15, 22, 0.5, "The 'Steady low-flow' strategy (coolest water, steady temperature)."),

@@ -248,6 +248,24 @@ class Offline(unittest.TestCase):
         today = agent.now_local().date().isoformat()                  # after 22:00 Hermes adjusts the rest of today
         self.assertTrue(any(r["by"] == "hermes" for r in revisions.for_date(today) + revisions.for_date(self.plan["for_date"])))
 
+    def test_learn_fits_running_curve_level_and_overshoot(self):
+        """Owner data 2026-11: running LWT sat ~9 C above the default curve and the slope fit was too noisy (r2 0.05),
+        so the old code kept the prior. The level must still be learned; overshoot comes from the recorded setpoint."""
+        import random, datetime as dt
+        from heatplanner import learn, model
+        rnd = random.Random(1)
+        rows, t0 = [], dt.datetime(2026, 11, 10, tzinfo=dt.timezone.utc)
+        for i in range(600):
+            out = 5 + rnd.uniform(-1, 1)
+            off = rnd.choice([-10, -5, -3])
+            heating = rnd.choice([1.0, 1.0, 0.5])
+            rows.append({"ts": (t0 + dt.timedelta(minutes=30 * i)).isoformat(), "outdoor": out, "room": 20.3 + rnd.uniform(-0.2, 0.2),
+                         "setpoint": 20.0, "heating": heating, "lwt": 46 - 0.55 * out + 0.9 * off + rnd.gauss(0, 4),
+                         "lwt_offset": off, "heat_kwh": 0.5, "cop": 4.4, "target": 18.0, "water_kwh": 0.0, "om_temp": out})
+        new, notes, info = learn.fit(rows)
+        self.assertGreater(new["lwc_a"], model.DEFAULT_PARAMS["lwc_a"] + 3, notes)
+        self.assertGreater(new["setpoint_overshoot_c"], 0.25)
+
     def test_sync_estimate(self):
         import datetime as dt
         from heatplanner import server

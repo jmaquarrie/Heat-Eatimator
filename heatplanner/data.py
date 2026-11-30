@@ -42,6 +42,30 @@ def load_params():
     return model.deep_merge(p, load_config().get("param_overrides") or {})
 
 
+def measured_house_load(days=7):
+    """Average house load (everything except space heating), from the grid meter: per whole day,
+    (grid import - heat pump heating kWh) / 24. Hot water stays in, because the model doesn't simulate it.
+    Includes battery round-trip losses. None without a grid meter or enough whole days."""
+    from zoneinfo import ZoneInfo
+    loc = ZoneInfo("Europe/London")
+    by = {}
+    for r in load_json("obs.json", {"rows": {}}).get("rows", {}).values():
+        if r.get("grid_kwh") is None or r.get("heat_kwh") is None:
+            continue
+        d = dt.datetime.fromisoformat(r["ts"]).astimezone(loc).date()
+        a = by.setdefault(d, [0, 0.0, 0.0])
+        a[0] += 1
+        a[1] += r["grid_kwh"]
+        a[2] += r["heat_kwh"]
+    whole = sorted((d, g, h) for d, (n, g, h) in by.items() if n >= 46)[-days:]
+    if not whole:
+        return None
+    kws = sorted((g - h) / 24.0 for _, g, h in whole)
+    med = kws[len(kws) // 2] if len(kws) % 2 else (kws[len(kws) // 2 - 1] + kws[len(kws) // 2]) / 2
+    return {"kw": round(med, 2), "days": len(whole), "last": whole[-1][0].isoformat(),
+            "last_grid_kwh": round(whole[-1][1], 1), "last_heat_kwh": round(whole[-1][2], 1)}
+
+
 # ------------------------------------------------------------------ HA history -> 30 min grid
 def _num(s):
     try:
@@ -207,6 +231,12 @@ def collect(ha, cfg, days=14):
             offs = _series(ha.history_attr(e["lwt_offset"], start.isoformat(), end.isoformat(), "temperature"))
         except Exception:
             offs = []
+    sps = []
+    if e.get("climate"):
+        try:   # the setpoint the pump really had (the thermostat's target), so learning and backtests use what ran
+            sps = _series(ha.history_attr(e["climate"], start.isoformat(), end.isoformat(), "temperature"))
+        except Exception:
+            sps = []
     gridkwh = None
     if e.get("grid_import_kwh"):
         try:
@@ -231,6 +261,7 @@ def collect(ha, cfg, days=14):
         row["water_kwh"] = water[g]
         row["grid_kwh"] = None if gridkwh is None else round(gridkwh[g], 4)
         row["lwt_offset"] = _mean_over(offs, g, g2) if offs else None
+        row["setpoint"] = _mean_over(sps, g, g2) if sps else None
         for k in ("battery_soc", "battery_charge_w", "battery_discharge_w"):
             row[k] = _mean_over(raw[k], g, g2) if raw[k] else None
         row["heating"] = None if onfrac is None else onfrac[g]

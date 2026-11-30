@@ -1,7 +1,7 @@
 /* Heat Planner service worker: app shell cached, last plan kept for offline viewing.
    Browsers only run service workers on HTTPS (or localhost), so this activates once the
    dashboard is served through a TLS proxy such as nginx proxy manager. */
-const SHELL = "hp-shell-v2", DATA = "hp-data-v1";
+const SHELL = "hp-shell-v6"  /* the server replaces this with a hash of the app files */, DATA = "hp-data-v1";
 const SHELL_FILES = ["/", "/static/app.css", "/static/app.js", "/static/icon.svg", "/static/icon-192.png", "/manifest.webmanifest"];
 const OFFLINE_API = ["/api/plan", "/api/params", "/api/plans", "/api/config", "/api/log"];
 

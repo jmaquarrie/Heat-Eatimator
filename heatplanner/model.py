@@ -30,6 +30,7 @@ DEFAULT_PARAMS = {
     "cop_load_slope": 0.5,       # COP falls as the compressor works harder: x(1 + slope*(ref - load)), load = output/capacity
     "cop_load_ref": 0.8,         # load at which your measured COP was taken (typical running under your routine; fitted)
     "cop_lwt_scale": 1.0,        # how strongly water temperature affects COP, relative to Daikin's published curve (fitted)
+    "setpoint_overshoot_c": 0.3,  # the pump holds the room this far above its setpoint (fitted from the recorded setpoint)
     "lwt_mod_c_per_k": 3.0,      # room modulation: water raised this much per °C the room is below its setpoint (assumption)
     "lwt_mod_max_c": 5.0,        # ...up to this much (Daikin's modulation limit; assumption)         # COP used to value heat left in the house at the end of the window
     "k_emit_kw_per_k": 1.0,      # radiator output per K of (mean water - room); 1.0 reproduces the observed 04:00-15:00 warm-up (refit daily)
@@ -57,6 +58,7 @@ DEFAULT_CONFIG = {
         "battery_charge_w": "sensor.anker_solix_battery_charging_power",       # stored for learning real battery behaviour
         "battery_discharge_w": "sensor.anker_solix_battery_discharging_power",
         "climate": "climate.altherma_room_temperature",              # read-only: used to check the pump follows the plan
+        "thermostat_automation": "automation.heat_planner_thermostat",  # read-only: when it last wrote (sync estimate)
         "lwt_offset": "climate.altherma_leaving_water_offset",      # its target temperature is the offset (K)
         "api_budget": "sensor.altherma_gateway_ratelimit_remaining_day",
     },
@@ -110,7 +112,8 @@ DEFAULT_CONFIG = {
     "lwt_offset": {"enabled": True, "min": -10, "max": 5, "step": 1, "write_cost_gbp": 0.01},
     # limits on what Hermes may change on its own (see agent.py / ai.py)
     "agent": {"max_adjustments_per_day": 8, "min_minutes_between": 20, "max_setpoint_change_c": 2.0,
-              "ai_max_deviation_c": 3.0, "webhook_url": "", "checkin_times": []},
+              "ai_max_deviation_c": 3.0, "webhook_url": "", "checkin_times": [],
+              "weekly_review_day": 6, "weekly_review_time": "18:00"},   # Sunday: Hermes rewrites the Savings recommendations
     "publish_sensors": True,   # write sensor.heatplanner_* states into HA after each plan (read-only for HA, safe to disable)
 }
 
@@ -315,6 +318,8 @@ def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
     house = cfg["house_load_kw"]
     fire = cfg["fire"]
     grid_cost = 0.0
+    house_cost = 0.0   # what the house alone would cost (same battery rules, no heat pump): the same for every plan
+    soc_h = soc        # the battery in that house-only run
     kwh_hp = 0.0
     kwh_by_slot = {"cosy": 0.0, "standard": 0.0, "peak": 0.0}
     pen = 0.0
@@ -328,6 +333,7 @@ def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
     pre = _precompute(cfg, params, ctx, steps)
     b_pub = params["cop_blend_published"]
     lscale = params.get("cop_lwt_scale", 1.0)
+    over = params.get("setpoint_overshoot_c", 0.0)
     for i in range(steps):
         now, hour, dayk, to, gains, rate, slot, cls, qmx, curve, pub_c, mix_c = pre[i]
         # which schedule applies: the start day's fixed tail, then the planned day
@@ -339,6 +345,7 @@ def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
             tgt = plan["day"][-1][2]
         q = 0.0
         off = lwt = None
+        tgt_h = tgt + over   # the pump heats to a little above the setpoint (thermostat hysteresis / minimum output)
         if wc:
             if dayk == 0:
                 off = target_for(plan["fixed_off"], hour)
@@ -348,10 +355,10 @@ def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
                 off = plan["day_off"][-1][2]
             # room modulation: the Daikin raises the water when the room is behind its setpoint, so a low offset
             # still recovers, but recovery runs hotter (and so less efficiently)
-            mod = min(params.get("lwt_mod_max_c", 5.0), params.get("lwt_mod_c_per_k", 3.0) * max(0.0, tgt - t_room))
+            mod = min(params.get("lwt_mod_max_c", 5.0), params.get("lwt_mod_c_per_k", 3.0) * max(0.0, tgt_h - t_room))
             lwt = min(55.0, max(20.0, curve + off + mod))
-        if t_room < tgt:
-            need = (tgt - t_room) * c / DT + ua * (t_room - to) - gains
+        if t_room < tgt_h:
+            need = (tgt_h - t_room) * c / DT + ua * (t_room - to) - gains
             q = min(max(need, 0.0), qmx)
             if wc:
                 q = min(q, emitter_max(params, lwt, t_room))
@@ -380,6 +387,17 @@ def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
                 soc -= d / eta
                 grid = (load * DT - d) / DT
         grid_cost += grid * DT * rate
+        grid_h = house
+        if use_battery:   # house-only run, so heating cost = the extra the heat pump adds (battery effects included)
+            if slot == "cosy":
+                chg = min(bat.get("max_charge_kw", bat["max_kw"]) * DT, (bat["capacity_kwh"] - soc_h) / eta)
+                soc_h += chg * eta
+                grid_h = house + chg / DT
+            else:
+                d = min(house * DT, bat.get("max_discharge_kw", bat["max_kw"]) * DT, max(0.0, soc_h - bat["reserve_kwh"]) * eta)
+                soc_h -= d / eta
+                grid_h = (house * DT - d) / DT
+        house_cost += grid_h * DT * rate
         cost_slot[slot] += grid * DT * rate
         kwh_hp += el * DT
         kwh_by_slot[slot] += el * DT
@@ -405,7 +423,7 @@ def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
         offs = [plan["fixed_off"][-1][2]] + [b[2] for b in plan["day_off"]]
         writes = sum(1 for a, b in zip(offs, offs[1:]) if a != b) * cfg.get("lwt_offset", {}).get("write_cost_gbp", 0.01)
     total = grid_cost - batt_value + terminal + pen + writes
-    out = {"writes": writes, "grid_cost": grid_cost, "batt_value": batt_value, "terminal": terminal, "penalty": pen,
+    out = {"writes": writes, "grid_cost": grid_cost, "house_cost": house_cost, "heating_cost": grid_cost - house_cost, "batt_value": batt_value, "terminal": terminal, "penalty": pen,
            "total": total, "kwh_hp": kwh_hp, "kwh_by_slot": kwh_by_slot, "t_end": t_room,
            "t_min_awake": tmin, "hours_below": hours_below, "soc_end": soc, "cost_slot": cost_slot}
     if trace:
@@ -438,16 +456,28 @@ def rise_blocks(cfg):
     return [any(x < b and a < y for x, y in cfg["tariff"]["cosy"]) for a, b in cfg["blocks"]]
 
 
+def clamp_setpoints(cfg, values):
+    """Snap setpoints onto the allowed grid: never below comfort.min_setpoint_c (the hard lower bound for any
+    setpoint the planner generates) or above max_setpoint_c."""
+    cands = setpoint_candidates(cfg)
+    return [min(cands, key=lambda c: (abs(c - float(v)), -c)) for v in values]
+
+
 def enforce_cosy_rises(cfg, values, prev, preheat=False):
     """Make a setpoint list obey the Cosy-rises rule. prev = the setpoint in force just before the first block.
     A block outside Cosy can't be above the block before it: it is clipped down, or with preheat the warm-up is
     moved back into the latest earlier Cosy block of the day (if there is one)."""
+    v = clamp_setpoints(cfg, values)
     if not cosy_rises_only(cfg):
-        return list(values)
+        return v
     ok = rise_blocks(cfg)
-    v = list(values)
+    floor = cfg["comfort"]["min_setpoint_c"]
+    if prev is not None:     # what was in force before may be below today's minimum: the minimum still wins
+        prev = max(prev, floor)
     for i in range(len(v)):
         before = v[i - 1] if i else prev
+        if before is None:
+            continue
         if ok[i] or v[i] <= before:
             continue
         j = max((k for k in range(i) if ok[k]), default=None) if preheat else None
@@ -504,7 +534,7 @@ def optimise(cfg, params, ctx, fixed, starts, use_battery=True, passes=4, offset
     rule = cosy_rises_only(cfg)
     prev0 = fixed[-1][2] if fixed else None
     ok = rise_blocks(cfg)
-    fix = (lambda v: enforce_cosy_rises(cfg, v, prev0)) if rule and prev0 is not None else (lambda v: v)
+    fix = (lambda v: enforce_cosy_rises(cfg, v, prev0)) if rule and prev0 is not None else (lambda v: clamp_setpoints(cfg, v))
     pairs = [(fix(list(st)), list(offsets) if offsets is not None else None) for st in starts]
     if tune_offsets and offsets is not None and ocands:
         lo, hi = min(ocands), max(ocands)

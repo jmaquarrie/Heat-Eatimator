@@ -90,7 +90,7 @@ def _hours(s):
 
 
 DEFAULT_ROUTINE = [18, 20, 18, 20.5, 19, 19, 18]
-SUMMARY_KEYS = ("total", "grid_cost", "penalty", "terminal", "kwh_hp", "kwh_by_slot", "t_min_awake", "t_end", "hours_below", "writes")
+SUMMARY_KEYS = ("total", "grid_cost", "house_cost", "heating_cost", "penalty", "terminal", "kwh_hp", "kwh_by_slot", "t_min_awake", "t_end", "hours_below", "writes")
 
 
 def get_helper(ha, cfg):
@@ -161,10 +161,9 @@ def strategies(cfg, ctx, current_vals, prev=None):
     """Reference strategies. With the Cosy-rises rule on (and prev, the setpoint in force at midnight, known) the
     generated ones warm up in Cosy instead; your routine is left exactly as it is, since it's the baseline."""
     out = _strategies(cfg, ctx, current_vals)
-    if prev is not None and model.cosy_rises_only(cfg):
-        for k in out:
-            if k != "Current routine":
-                out[k] = model.enforce_cosy_rises(cfg, out[k], prev, preheat=True)
+    for k in out:
+        if k != "Current routine":   # generated plans always respect min/max setpoint, and the Cosy rule if on
+            out[k] = model.enforce_cosy_rises(cfg, out[k], prev, preheat=True)
     return out
 
 
@@ -180,6 +179,15 @@ def _strategies(cfg, ctx, current_vals):
     low_flow = [slf.get("night_c", 19.5) if asleep(a, b) else slf.get("day_c", 20.0) for a, b in cfg["blocks"]]
     return {"Current routine": current_vals, "Steady comfort temp (battery covers gaps)": steady,
             "Cosy windows only (floors off-peak)": cosy_only, "Steady low-flow": low_flow}
+
+
+def _log_event(rec):
+    try:
+        rec = dict(rec, at=dt.datetime.now(LOCAL).isoformat(timespec="seconds"))
+        with open(data.path("log.jsonl"), "a") as f:
+            f.write(json.dumps(rec) + "\n")
+    except Exception:
+        pass
 
 
 def battery_limits(ha, cfg):
@@ -242,6 +250,10 @@ def build_plan(ha, cfg, params, now=None, wx=None):
         results["Setpoints only (offset unchanged, for reference)"] = summary(sp_vals, cur_offs, ev(sp_vals, cur_offs))
     else:
         best_vals, best_offs = sp_vals, None
+    lo = cfg["comfort"]["min_setpoint_c"]
+    if min(best_vals) < lo - 1e-9:   # should be impossible now; if it ever happens, clamp and say so loudly
+        _log_event({"event": "warning", "msg": "optimised setpoint below min_setpoint_c; clamped", "values": best_vals, "min": lo})
+        best_vals = model.clamp_setpoints(cfg, best_vals)
     r = ev(best_vals, best_offs, trace=True)
     results["Optimised"] = summary(best_vals, best_offs, r)
     nb = ev(best_vals, best_offs, use_battery=False)
@@ -257,7 +269,7 @@ def build_plan(ha, cfg, params, now=None, wx=None):
     pinned = load_overrides().get(tomorrow.isoformat())
     manual = None
     if pinned:
-        p_vals = check_values(cfg, pinned["values"])
+        p_vals = model.clamp_setpoints(cfg, pinned["values"])   # saved before a min/max change? keep it valid
         p_offs = None
         if use_off:
             p_offs = [round(float(o)) for o in (pinned.get("offsets") or cur_offs)]
@@ -267,7 +279,7 @@ def build_plan(ha, cfg, params, now=None, wx=None):
     from . import ai as ai_mod                      # set by Hermes for this day (based on the Optimised plan)
     air = ai_mod.load().get(tomorrow.isoformat())
     if air:
-        a_vals = check_values(cfg, air["values"])
+        a_vals = model.clamp_setpoints(cfg, air["values"])
         a_offs = [round(float(o)) for o in (air.get("offsets") or cur_offs)] if use_off else None
         results["AI routine"] = dict(summary(a_vals, a_offs, ev(a_vals, a_offs)), reason=air.get("reason"), at=air.get("at"),
                                      applied=air.get("applied", False))
@@ -567,6 +579,7 @@ def build_outlook(ha, cfg, params, wx, start, chosen_vals, cur_off=None, ocands=
                         "forecast_mean": round(sum(tm) / len(tm), 1) if tm else None,
                         "blocks": plan_blocks(cfg, vals, offs),
                         "grid_cost": round(r["grid_cost"], 2), "penalty": round(r["penalty"], 2), "total": round(r["total"], 2),
+                        "house_cost": round(r["house_cost"], 2), "heating_cost": round(r["heating_cost"], 2),
                         "current_total": round(cur["total"], 2), "current_grid_cost": round(cur["grid_cost"], 2),
                         "hours_below": round(r["hours_below"], 2), "current_hours_below": round(cur["hours_below"], 2),
                         "kwh_hp": round(r["kwh_hp"], 1)})

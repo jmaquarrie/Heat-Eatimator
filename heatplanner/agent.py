@@ -137,6 +137,15 @@ def project_today(ha, cfg, plan, values=None, offsets=None, trace=True):
     return out
 
 
+def cosy_raises(cfg, old, new, skip=()):
+    """Blocks outside Cosy whose setpoint `new` raises above what's in force (`old`). Empty when the
+    Cosy-rises rule is off. Intraday, the rule is applied per block against the plan in force."""
+    if not model.cosy_rises_only(cfg):
+        return []
+    ok = model.rise_blocks(cfg)
+    return [i for i, (a, b) in enumerate(zip(old, new)) if i not in skip and not ok[i] and b > a + 1e-9]
+
+
 def suggest_today(ha, cfg, plan, passes=3):
     """Re-optimise the blocks of today that haven't ended, from the measured state now."""
     tv, to, nv, no, source = _today_parts(cfg, plan)
@@ -155,11 +164,13 @@ def suggest_today(ha, cfg, plan, passes=3):
     vals, offs = list(tv), list(to) if to is not None else None
     best = base["total"]
     free = [i for i in range(len(cfg["blocks"])) if i not in locked]
+    # Cosy-rises rule: outside Cosy a suggestion may hold or lower a block, never raise it above what's in force
+    rule_ok = model.rise_blocks(cfg) if model.cosy_rises_only(cfg) else [True] * len(cfg["blocks"])
     for _ in range(passes):
         improved = False
         for i in free:
             for c in cands:
-                if c != vals[i]:
+                if c != vals[i] and (rule_ok[i] or c <= tv[i]):
                     t = vals[:i] + [c] + vals[i + 1:]
                     s_ = ev(t, offs)["total"]
                     if s_ < best - 1e-6:
@@ -197,7 +208,7 @@ def suggest_today(ha, cfg, plan, passes=3):
 
 
 # ------------------------------------------------------------------ guarded adjustment
-def adjust(ha, cfg, plan, values, offsets=None, reason="", by="hermes", post_update=True):
+def adjust(ha, cfg, plan, values, offsets=None, reason="", by="hermes", post_update=True, override_cosy_rule=False):
     """Apply new setpoints/offsets to the rest of today, within the guard rails. Records a revision and
     (by default) posts a written update to the chat."""
     if not reason or len(reason.strip()) < 5:
@@ -209,6 +220,11 @@ def adjust(ha, cfg, plan, values, offsets=None, reason="", by="hermes", post_upd
         offsets = planner.check_offsets(cfg, plan, offsets)
     else:
         offsets = to
+    raised = cosy_raises(cfg, tv, values)
+    if raised and not override_cosy_rule:
+        i = raised[0]
+        raise ValueError("%02d:00 block: raising %.1f° to %.1f° outside a Cosy window breaks the Cosy-rises rule. For a genuine "
+                         "comfort problem, send override_cosy_rule: true and say why in the reason." % (cfg["blocks"][i][0], tv[i], values[i]))
     for i, (a, b) in enumerate(zip(tv, values)):
         if abs(a - b) > g["max_setpoint_change_c"] + 1e-9:
             raise ValueError("%02d:00 block: change of %.1f° exceeds the %.1f° limit for automatic adjustments"
@@ -233,7 +249,7 @@ def adjust(ha, cfg, plan, values, offsets=None, reason="", by="hermes", post_upd
     msg = None
     if post_update:
         lines = revisions.describe(cfg, rev) if rev else []
-        text = reason.strip() + ("\n\nChanged: " + "; ".join(lines) if lines else "") + \
+        text = reason.strip() + ("\n\n(Raised outside Cosy: Cosy-rises rule overridden for comfort.)" if raised else "") + ("\n\nChanged: " + "; ".join(lines) if lines else "") + \
             "\nProjected rest of today: electricity £%.2f → £%.2f, time below comfort %.1f h → %.1f h." % (
                 proj_before["grid_cost"], proj_after["grid_cost"], proj_before["hours_below"], proj_after["hours_below"])
         msg = chat_add(by, text, kind="update", meta={"revision": rev and rev["id"], "date": today})
@@ -299,9 +315,17 @@ def checkin_loop(get_cfg):
             cfg = get_cfg()
             now = now_local()
             key = now.strftime("%Y-%m-%d %H:%M")
-            if now.strftime("%H:%M") in settings(cfg)["checkin_times"] and key not in done:
+            g = settings(cfg)
+            if now.strftime("%H:%M") in g["checkin_times"] and key not in done:
                 done.add(key)
                 notify(cfg, {"type": "checkin", "at": now.isoformat(timespec="minutes"), "state_url": "/api/agent/state"})
+            wk = "weekly " + now.strftime("%Y-%m-%d")
+            if now.weekday() == int(g.get("weekly_review_day", 6)) and now.strftime("%H:%M") == g.get("weekly_review_time", "18:00") \
+                    and wk not in done:
+                done.add(wk)   # the weekly savings review: see HERMES_WEEKLY_REVIEW.md
+                notify(cfg, {"type": "weekly_review", "at": now.isoformat(timespec="minutes"),
+                             "insights_url": "/api/agent/insights", "post_url": "/api/agent/recommendations",
+                             "instructions": "HERMES_WEEKLY_REVIEW.md"})
         except Exception:
             pass
         time.sleep(20)

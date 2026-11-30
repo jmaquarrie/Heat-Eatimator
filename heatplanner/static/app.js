@@ -38,6 +38,8 @@ const fmtDate = (d) => WD[wdIdx(d)] + " " + d.getDate() + " " + MON[d.getMonth()
 const isoDate = (d) => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
 const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
 const nowH = () => { const n = new Date(); return n.getHours() + n.getMinutes() / 60; };
+// "will sync at ~08:35" while the pump hasn't caught up with the plan yet (status.sync, from the server)
+const syncText = (st) => !st.sync ? "" : st.sync.at ? " · syncs " + (st.sync.known ? "at" : "by about") + " " + st.sync.at : " · " + st.sync.reason;
 const tile = (k, v, d) => '<div class="tile"><div class="k">' + k + '</div><div class="v">' + v + '</div><div class="d">' + (d || "") + "</div></div>";
 
 function tariff(h) {
@@ -102,6 +104,7 @@ async function loadAll() {
   render();
   loadStatus();
   api("/api/actuals").then((a) => { S.actuals = a; renderActuals(); renderMeter(); }).catch(() => { renderMeter(); });
+  loadSavings();
 }
 async function loadStatus() {
   try { S.status = await api("/api/status"); } catch (e) { S.status = { available: false, error: String(e.message) }; }
@@ -281,7 +284,7 @@ function renderChips() {
   else if (!st.available) out.push(chip("warn", "Live data unavailable", st.error));
   else {
     if (st.following === true) out.push(chip("good", "Heat pump <b>following plan</b>", "Thermostat setpoint matches the planner helper"));
-    else if (st.following === false) out.push(chip("warn", "Pump at <b>" + deg(st.climate.setpoint) + "</b>, plan <b>" + deg(st.helper.temperature) + "</b>", "Expected until the HA automation linking the helper to the thermostat is in place"));
+    else if (st.following === false) out.push(chip("warn", "Pump at <b>" + deg(st.climate.setpoint) + "</b>, plan <b>" + deg(st.helper.temperature) + "</b>" + syncText(st), "The Home Assistant automation copies the plan to the pump at :05 and :35, at most once every 25 minutes"));
     else out.push(chip("", "Pump link: not set up yet"));
     if (offOn() && st.offset_following === false) out.push(chip("warn", "Offset at <b>" + sgn(st.offset.value) + "</b>, plan <b>" + sgn(st.helper.lwt_offset) + "</b>", "Expected until the offset automation is in place"));
     if (st.api_budget != null) out.push(chip(st.api_budget < 15 ? "warn" : "", "Daikin API left <b>" + Math.round(st.api_budget) + "</b>", "Daikin cloud calls left today (about 200 a day)"));
@@ -323,7 +326,7 @@ function renderNow() {
     const pv = st.helper && st.helper.lwt_offset != null ? st.helper.lwt_offset : curB && curB.lwt_offset != null ? curB.lwt_offset : null;
     facts.push('<div class="fact"><span>Water offset</span><b>' + (st.offset && st.offset.value != null ? sgn(st.offset.value) + "°" : "–") + "</b><small>" + (pv != null ? "plan " + sgn(pv) + "°" : "") + (st.offset && st.offset.lwt != null ? " · water " + deg(st.offset.lwt) : "") + "</small></div>");
   }
-  if (st.heating) facts.push('<div class="fact"><span>Heating</span><b>' + (st.heating === "on" ? "Running" : "Idle") + "</b><small>" + (st.following === true ? "following plan" : st.following === false ? "not following plan" : "pump link not set") + "</small></div>");
+  if (st.heating) facts.push('<div class="fact"><span>Heating</span><b>' + (st.heating === "on" ? "Running" : "Idle") + "</b><small>" + (st.following === true ? "following plan" : st.following === false ? "pump " + deg(st.climate.setpoint) + ", plan " + deg(st.helper.temperature) + syncText(st) : "pump link not set") + "</small></div>");
   let strip24 = "";
   if (tb) strip24 = '<div class="today"><div class="mini-title">Today\'s setpoints</div><div class="today-strip">' + strip(tb) + '<i class="now-mark" style="left:' + (h / 24 * 100).toFixed(2) + '%"></i></div><div class="today-ax"><span>00</span><span>06</span><span>12</span><span>18</span><span>24</span></div></div>';
   $("#now-card").innerHTML =
@@ -395,7 +398,7 @@ function renderHero() {
   renderAIBanner();
   $("#hero-why").innerHTML = why;
   $("#hero-tiles").innerHTML = [
-    tile("Electricity", gbp(ch.grid_cost), "Routine " + gbp(cur.grid_cost) + " · incl. house"),
+    tile("Electricity", gbp(ch.grid_cost), ch.house_cost != null ? "House " + gbp(ch.house_cost) + " + heating " + gbp(ch.heating_cost) + " · routine heating " + gbp(cur.heating_cost) : "Routine " + gbp(cur.grid_cost) + " · incl. house"),
     tile("Pump electricity", ch.kwh_hp.toFixed(1) + " kWh", "Routine " + cur.kwh_hp.toFixed(1) + " kWh"),
     tile("Coldest while awake", deg(ch.t_min_awake), "Comfort floor " + deg(S.cfg.comfort.soft_floor_c)),
     tile("Comfort", comfortText(ch, true), "Routine: " + comfortText(cur, true).toLowerCase()),
@@ -746,7 +749,7 @@ function renderEdSummary() {
   const vsPlan = (a, b, unit) => { if (!e) return ""; const d = a - b; if (Math.abs(d) < 0.005) return '<span class="d">same as plan</span>'; return '<span class="d ' + (d < 0 ? "up-good" : "up-bad") + '">' + (d < 0 ? "▼ " : "▲ ") + (unit ? Math.abs(d).toFixed(1) + " " + unit : gbp(Math.abs(d))) + (d < 0 ? " less" : " more") + " than plan</span>"; };
   const dg = r.grid_cost - cur.grid_cost;
   $("#ed-summary").innerHTML = [
-    tile("Electricity", gbp(r.grid_cost), vsPlan(r.grid_cost, ch.grid_cost) || moneyDelta(r.grid_cost, cur.grid_cost)),
+    tile("Electricity", gbp(r.grid_cost), (vsPlan(r.grid_cost, ch.grid_cost) || moneyDelta(r.grid_cost, cur.grid_cost)) + (r.house_cost != null ? '<span class="d" style="color:var(--muted)">heating ' + gbp(r.heating_cost) + " + house " + gbp(r.house_cost) + "</span>" : "")),
     tile("vs your routine", (dg > 0.005 ? "+" : "") + gbp(dg), dg <= 0.005 ? "electricity saved" : "extra electricity"),
     tile("Comfort", comfortText(r, true), e ? "plan: " + comfortText(ch, true).toLowerCase() : "routine: " + comfortText(cur, true).toLowerCase()),
     tile("Pump", r.kwh_hp.toFixed(1) + " kWh", vsPlan(r.kwh_hp, ch.kwh_hp, "kWh") || "heating only"),
@@ -808,7 +811,7 @@ function renderStrategies() {
     const ok = r.hours_below == null ? r.penalty < 0.05 : r.hours_below < 0.25;
     const isAI = n === "AI routine";
     return '<article class="scard' + (chosen ? " is-chosen" : "") + (isAI ? " ai-glow" : "") + '"><div class="nm">' + (isAI ? AI_ICON : '<i class="sw' + (base ? " dot" : "") + '" style="border-color:' + COLOR[n] + '"></i>') + esc(NAMES[n] || n) + (chosen ? ' <span class="tag chosen">Chosen</span>' : isAI && !r.applied ? ' <span class="tag">suggested</span>' : "") + "</div>" +
-      '<div><div class="k-small">Electricity</div><div class="big">' + gbp(r.grid_cost) + "</div>" + (base ? '<span class="d" style="color:var(--muted)">Baseline</span>' : moneyDelta(r.grid_cost, cur.grid_cost)) + "</div>" +
+      '<div><div class="k-small">Electricity</div><div class="big">' + gbp(r.grid_cost) + "</div>" + (r.house_cost != null ? '<div class="k-small split">heating ' + gbp(r.heating_cost) + " + house " + gbp(r.house_cost) + "</div>" : "") + (base ? '<span class="d" style="color:var(--muted)">Baseline</span>' : moneyDelta(r.grid_cost, cur.grid_cost)) + "</div>" +
       '<div class="comfort ' + (ok ? "ok" : "low") + '"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">' + (ok ? '<path d="M3 8.5l3 3 7-7" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/>' : '<path d="M8 3v6M8 12v.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>') + "</svg>" + comfortText(r) + "</div>" +
       (cmp[n] ? sparkline(cmp[n].room, COLOR[n], lo, hi) : "") +
       strip(tidy(r.values), false) +
@@ -1017,6 +1020,58 @@ function renderMeter() {
 }
 
 /* ---------------------------------------------------------------- history */
+/* ---------------------------------------------------------------- savings */
+const ACTOR = { you: "You", installer: "Installer", planner: "Planner", hermes: "Hermes" };
+const ST_LABEL = { open: "Open", in_progress: "Trying it", done: "Done", dismissed: "Dismissed" };
+async function loadSavings() {
+  try { S.ins = await api("/api/insights"); } catch (e) { S.ins = { error: e.message }; }
+  renderSavings();
+}
+function renderSavings() {
+  const v = S.ins;
+  if (!v || !$("#sv-recs")) return;
+  if (v.error) { $("#sv-recs").innerHTML = '<p class="muted">Couldn\'t load savings data: ' + esc(v.error) + "</p>"; return; }
+  const m = v.metrics, rec = v.recommendations;
+  const when = rec.updated_at ? new Date(rec.updated_at).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" }) : null;
+  $("#sv-sub").innerHTML = (m.from ? "Measured " + esc(dateOf(m.from).toLocaleDateString("en-GB", { day: "numeric", month: "short" })) + " to " + esc(dateOf(m.to).toLocaleDateString("en-GB", { day: "numeric", month: "short" })) + ". " : "") +
+    (rec.source === "hermes" ? "Recommendations reviewed by Hermes on " + esc(when) + (rec.stale ? ' <span class="tag warn">overdue: ' + rec.age_days + " days old</span>" : "") + "." : "Built-in suggestions from your data; Hermes rewrites these every Sunday.");
+  const sum = $("#sv-summary");
+  sum.hidden = !rec.summary;
+  if (rec.summary) sum.innerHTML = '<div class="sv-who">' + AI_ICON + " <b>Hermes's weekly review</b></div><p>" + esc(rec.summary) + "</p>";
+  const pct = (a, b) => (a != null && b != null && b ? Math.round(100 * (a - b) / b) : null);
+  const dc = pct(m.cost_gbp_day, m.cost_gbp_day_prev), wa = m.heating_change_pct_weather_adjusted;
+  const arrow = (x, goodDown = true) => x == null ? "" : '<span class="d ' + ((x < 0) === goodDown ? "up-good" : "up-bad") + '">' + (x < 0 ? "▼ " : "▲ ") + Math.abs(x) + "%</span>";
+  $("#sv-tiles").innerHTML = [
+    tile("Electricity a day", m.cost_gbp_day != null ? gbp(m.cost_gbp_day) : "–", (arrow(dc) + " vs previous week" + (m.outdoor_c != null ? " · " + deg(m.outdoor_c) + " outside (was " + deg(m.outdoor_c_prev) + ")" : ""))),
+    tile("Heating, weather-adjusted", m.heat_kwh_per_kday != null ? m.heat_kwh_per_kday.toFixed(2) + " kWh/°C·day" : "–", wa != null ? arrow(wa) + " vs previous week" : "pump kWh ÷ (inside − outside)"),
+    tile("House always-on load", m.base_load_kw != null ? m.base_load_kw.toFixed(2) + " kW" : "–", "setting " + (m.base_load_setting_kw ?? "–") + " kW · grid minus pump"),
+    tile("Bought outside Cosy", m.noncosy_kwh_day != null ? m.noncosy_kwh_day.toFixed(1) + " kWh/day" : "–", m.noncosy_premium_gbp_day != null ? gbp(m.noncosy_premium_gbp_day) + " a day more than at Cosy prices" : ""),
+    tile("Hot water in Cosy", m.hot_water_cosy_share != null ? Math.round(100 * m.hot_water_cosy_share) + "%" : "–", m.water_kwh_day != null ? m.water_kwh_day.toFixed(1) + " kWh a day" : ""),
+    tile("Room above setpoint", m.room_above_setpoint_c != null ? "+" + m.room_above_setpoint_c.toFixed(2) + "°" : "–", m.room_above_setpoint_c != null ? "while the pump cycles" : "needs a week of recorded pump setpoint"),
+  ].join("");
+  const items = rec.items.slice().sort((a, b) => (a.status === "done" || a.status === "dismissed") - (b.status === "done" || b.status === "dismissed") || (b.saving_gbp_day || 0) - (a.saving_gbp_day || 0));
+  const openSum = items.filter((i) => i.status === "open" || i.status === "in_progress").reduce((s, i) => s + (i.saving_gbp_day || 0), 0);
+  $("#sv-recs").innerHTML = (openSum > 0 ? '<p class="sv-total">Open items add up to about <b>' + gbp(openSum) + " a day</b> (≈ " + gbp(openSum * 30) + " a month). Estimates, not promises.</p>" : "") +
+    items.map((i) => '<article class="sv-rec st-' + i.status + (rec.source === "hermes" ? " ai" : "") + '" data-rec="' + esc(i.id) + '">' +
+      '<div class="sv-top"><h4>' + esc(i.title) + "</h4>" + (i.saving_gbp_day != null ? '<span class="sv-save">≈ ' + gbp(i.saving_gbp_day) + "/day</span>" : '<span class="sv-save none">' + esc(i.confidence) + "</span>") + "</div>" +
+      '<div class="sv-meta"><span class="tag">' + esc(ACTOR[i.action_by] || i.action_by) + '</span><span class="tag">' + esc(i.confidence) + "</span>" + (i.status !== "open" ? '<span class="tag st">' + esc(ST_LABEL[i.status]) + "</span>" : "") + "</div>" +
+      "<p>" + esc(i.detail) + '</p><p class="sv-ev"><b>Evidence:</b> ' + esc(i.evidence) + "</p>" +
+      '<div class="sv-act">' + (i.status === "open" ? '<button type="button" class="btn ghost sm" data-st="in_progress">Trying it</button><button type="button" class="btn ghost sm" data-st="done">Done</button><button type="button" class="btn ghost sm" data-st="dismissed">Not for me</button>' : '<button type="button" class="btn ghost sm" data-st="open">Reopen</button>' + (i.status === "in_progress" ? '<button type="button" class="btn ghost sm" data-st="done">Done</button>' : "")) + "</div></article>").join("");
+  const bars = (el, arr, scale) => { el.innerHTML = arr.map((x, h) => '<i class="' + (tariff(h + 0.25).slot === "cosy" ? "cz" : "") + '" style="--h:' + Math.min(100, scale ? 100 * x / scale : 0).toFixed(1) + '%" title="' + hh(h) + ": " + x.toFixed(2) + ' kWh"></i>').join(""); };
+  const mx = Math.max(0.05, ...m.import_outside_cosy_by_hour, ...m.hot_water_by_hour);
+  bars($("#sv-imp"), m.import_outside_cosy_by_hour, mx); bars($("#sv-water"), m.hot_water_by_hour, mx);
+  $("#sv-days").innerHTML = "<thead><tr><th>Day</th><th class=r>Outside</th><th class=r>Room</th><th class=r>Pump kWh</th><th class=r>Hot water</th><th class=r>Grid kWh</th><th class=r>Outside Cosy</th><th class=r>Cost</th></tr></thead><tbody>" +
+    m.daily.slice().reverse().map((d) => "<tr><td>" + esc(dateOf(d.date).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" })) + "</td><td class=r>" + (d.outdoor != null ? deg(d.outdoor) : "–") + "</td><td class=r>" + (d.room != null ? deg(d.room) : "–") + "</td><td class=r>" + d.heat_kwh.toFixed(1) + "</td><td class=r>" + d.water_kwh.toFixed(1) + "</td><td class=r>" + (d.grid_kwh != null ? d.grid_kwh.toFixed(1) : "–") + "</td><td class=r>" + (d.noncosy_kwh != null ? d.noncosy_kwh.toFixed(1) : "–") + "</td><td class=r>" + (d.cost_gbp != null ? gbp(d.cost_gbp) : "–") + "</td></tr>").join("") + "</tbody>";
+}
+function wireSavings() {
+  $("#sv-recs").addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-st]"); if (!b) return;
+    const id = b.closest("[data-rec]").dataset.rec;
+    b.disabled = true;
+    try { await api("/api/recommendations/status", { id, status: b.dataset.st }); await loadSavings(); }
+    catch (err) { b.disabled = false; alert("Couldn't save: " + err.message); }
+  });
+}
 function renderHistory() {
   const idx = S.idx.slice().reverse();
   const scored = idx.filter((i) => i.score != null);
@@ -1102,7 +1157,15 @@ function markDirty(f, v) {
   else SET.dirty[f.path] = v;
   const row = document.querySelector('[data-row="' + CSS.escape(f.path) + '"]');
   if (row) row.classList.toggle("dirty", f.path in SET.dirty);
+  const meas = row && row.querySelector("[data-meas]");
+  if (meas) meas.outerHTML = measuredNote(f, v);
   updateSetBar();
+}
+function measuredNote(f, v) {
+  // e.g. house load: show the figure measured from the grid meter, and warn when the setting is far from it
+  if (!f.measured) return "";
+  const m = f.measured.value, far = m > 0 && Math.abs(+v - m) / m > 0.3;
+  return '<small class="set-meas' + (far ? " warn" : "") + '" data-meas="' + esc(f.path) + '">' + (far ? "⚠ " + esc(fmtSetting(f, v)) + (f.unit ? " " + esc(f.unit) : "") + " is far from what your meter shows. " : "") + esc(f.measured.text) + "</small>";
 }
 function settingRow(f) {
   const v = setVal(f), dirty = f.path in SET.dirty || SET.resets.has(f.path), id = "set_" + f.path.replace(/\W/g, "_");
@@ -1119,7 +1182,7 @@ function settingRow(f) {
   const note = f.source === "fitted" ? "fitted · default " + fmtSetting(f, f.default) : f.source === "pinned" ? "pinned · fitted " + fmtSetting(f, f.default) : f.source === "custom" ? "yours · default " + fmtSetting(f, f.default) : "default";
   const canReset = f.source === "custom" || f.source === "pinned" || f.path in SET.dirty;
   return '<div class="set-row' + (dirty ? " dirty" : "") + '" data-row="' + esc(f.path) + '"><div class="set-lab"><label for="' + id + '">' + esc(f.label) + "</label>" +
-    (f.help ? "<small>" + esc(f.help) + "</small>" : "") + '</div><div class="set-in">' + input +
+    (f.help ? "<small>" + esc(f.help) + "</small>" : "") + measuredNote(f, v) + '</div><div class="set-in">' + input +
     '<span class="set-src src-' + f.source + '">' + esc(SET.resets.has(f.path) ? "back to " + (f.source === "pinned" ? "fitted" : "default") + " on save" : note) + "</span>" +
     (canReset ? '<button type="button" class="icon-btn sm" data-reset="' + esc(f.path) + '" title="Reset to ' + (f.source === "pinned" ? "the fitted value" : "default") + '" aria-label="Reset ' + esc(f.label) + '">↺</button>' : "") + "</div></div>";
 }
@@ -1208,7 +1271,7 @@ function renderChat() {
   if (!S.chat.length) { log.innerHTML = '<li class="empty">Ask Hermes anything about today\'s heating. Hermes also posts here whenever it changes the plan, and says why.</li>'; return; }
   log.innerHTML = S.chat.slice(-80).map((m) => '<li class="from-' + esc(m.from) + " kind-" + esc(m.kind) + '">' + esc(m.text) + "<time>" + esc(m.at.slice(11, 16)) + (m.at.slice(0, 10) !== isoDate(new Date()) ? " · " + esc(m.at.slice(5, 10)) : "") + "</time></li>").join("");
   const pend = S.chat[S.chat.length - 1];
-  if (pend.from === "you") log.insertAdjacentHTML("beforeend", '<li class="empty">' + (S.agent.last_seen && (Date.now() - new Date(S.agent.last_seen.slice(0, 19))) < 3 * 60000 ? "Hermes is thinking…" : "Sent. Hermes will reply when it next checks in.") + "</li>");
+  if (pend.from === "you") log.insertAdjacentHTML("beforeend", '<li class="empty">' + ((Date.now() - new Date(pend.at.slice(0, 19))) < 10 * 60000 ? "Sent to Hermes. Thinking…" : "Hermes has not replied yet. It should answer shortly.") + "</li>");
   log.scrollTop = log.scrollHeight;
 }
 function wireChat() {
@@ -1267,7 +1330,7 @@ function wireTabs() {
 }
 let rz = null, wasMobile = MOBILE();
 addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() => { if (MOBILE() !== wasMobile) { wasMobile = MOBILE(); setTab(document.body.dataset.tab, false); } else drawCharts(); }, 150); });
-wireTheme(); wireEditor(); wireOcc(); wireTabs(); wireChat(); wireSettings();
+wireTheme(); wireEditor(); wireOcc(); wireTabs(); wireChat(); wireSettings(); wireSavings();
 loadAll().catch((e) => { $("#loading").textContent = "Could not load the plan: " + e.message; });
 setInterval(loadStatus, 60000);
 setInterval(() => { if (!S.edit && document.visibilityState === "visible" && !$("#dlg").open) loadAll(); }, 300000);

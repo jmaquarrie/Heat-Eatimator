@@ -249,6 +249,67 @@ old code).
 - `planner.strategies(..., prev=)` applies the rule to the generated strategies. The routine is left alone.
 - `ai.set_routine` refuses a rise outside Cosy while the rule is on.
 
+## Update 30 Nov (later): fixes from the owner's issues file
+1. **Setpoints below `comfort.min_setpoint_c`:**
+   - Cause: optimiser start values (your routine contains 18.0) were never clamped, and the Cosy-rule clip carried
+     tonight's 18.0 (from the schedule in force) forward.
+   - Fix: `model.clamp_setpoints()` snaps every candidate, start and generated strategy to [min, max], and
+     `enforce_cosy_rises` floors at the minimum. `build_plan` clamps and logs a `warning` event to `log.jsonl` if
+     Optimised ever comes out below the minimum.
+   - Stored pinned edits and AI routines are clamped rather than rejected, so a later change to min/max can't break
+     the 22:00 run.
+   - Test: `test_min_setpoint_is_a_hard_floor`, with the rule on and off.
+   - The sleep and away floors are comfort-penalty floors, not setpoint limits; the Settings help now says so.
+2. **House load:**
+   - `simulate` splits `grid_cost` into `house_cost` (base load, the same for every plan) and `heating_cost`.
+     The plan hero, Compare cards and editor show "house £x + heating £y".
+   - Settings shows the measured house load, the median over the last 7 whole days of (grid import − heat pump kWh)
+     ÷ 24, from `obs.json`. It warns when the setting is more than 30% away. Hot water and battery losses are included.
+3. **Plan reaches the pump late:**
+   - `deploy/ha/planner_to_thermostat.yaml` and `planner_offset_to_daikin.yaml` now allow a write every 25 minutes
+     (was 55), with catch-up checks at :05/:35 (setpoint) and :07/:37 (offset). **The owner needs to paste both
+     into HA again.**
+   - `/api/status` adds `sync: {at, known}` when the pump and plan differ. It's worked out from
+     `automation.heat_planner_thermostat`'s `last_triggered` (`entities.thermostat_automation`). The header chip and
+     Heating tile show "syncs at HH:MM".
+4. **Local UI edits:**
+   - The chat pending text from the live host is now in the repo.
+   - `/sw.js` is served with the cache name set to a hash of the app files, so every release refreshes phones
+     without a manual bump.
+5. **Hermes adjustments:** `/api/agent/adjust` follows the Cosy-rises rule unless it is sent `override_cosy_rule: true`,
+   and `/api/agent/suggest` never proposes a raise outside Cosy.
+
+## Update 30 Nov (evening): model refit against the owner's 20-day export
+Backtest on 25–29 Nov, using the setpoints actually in force (28–29: the owner's manual 19.5/20 at −10):
+- Before: 66 kWh predicted vs 93 measured, MAE 5.4 kWh/day.
+- After the changes below: 81 vs 93, MAE 3.5.
+
+Changes:
+- **Running water temperature:** it sits about 9 °C above the default curve (`lwt − curve = 9.2 + 0.90 × offset`), so the
+  model's LWT at −10 was ~25 °C where the pump really ran ~34 °C, and the COP was far too high. The weather-curve
+  slope fit is too noisy (r² 0.05), so `learn.py` now fits the curve's level with the prior slope instead of giving up.
+- **COP vs water temperature:** HA COP falls 0.06 per °C, about 0.44× Daikin's published sensitivity. The existing
+  `cop_lwt_scale` fit picks this up.
+- **`setpoint_overshoot_c`** (default 0.3, new Settings field): the room ran 0.3–1.2 °C above setpoint. It's fitted from
+  the recorded pump setpoint (room − setpoint while cycling, after 2 h of steady setpoint).
+- **Pump setpoint recorded:** `data.py` now records the pump's real setpoint (`setpoint`, from the climate entity's
+  `temperature` attribute). `entities.target` (`sensor.heat_pump_scheduled_target`) turned out to be the old Onecta
+  schedule, so backtests were using the wrong setpoints. Backtests prefer `setpoint`.
+- **`house_cost`** is now the cost of a house-only run (same battery rules, no heat pump); `heating_cost` = grid − house.
+
+## Update 1 Dec: Savings dashboard and Hermes's weekly review
+- `heatplanner/insights.py`: weekly metrics measured from `obs.json` (cost, weather-adjusted heating, base load, import
+  outside Cosy by hour, hot-water timing, overshoot, LWT above the curve, COP) and the recommendations store
+  (`recommendations.json`, history in `recommendations_history.json`). Built-in suggestions are shown until Hermes posts.
+- Endpoints:
+  - `GET /api/insights`;
+  - `POST /api/recommendations/status` (write key);
+  - `GET /api/agent/insights`;
+  - `POST /api/agent/recommendations`.
+- `agent.checkin_loop` sends `{"type":"weekly_review"}` to the webhook on `agent.weekly_review_day` (6 = Sunday) at
+  `agent.weekly_review_time` (18:00). Both are in Settings → Hermes.
+- **Hermes setup:** read `HERMES_WEEKLY_REVIEW.md` and create the memory files it describes in the `heatpump` profile.
+
 ## 4. What the owner still has to do in HA
 1. Review and paste `deploy/ha/planner_to_thermostat.yaml` (setpoint → `climate.altherma_room_temperature`).
 2. Review and paste `deploy/ha/planner_offset_to_daikin.yaml` (lwt_offset → `climate.altherma_leaving_water_offset`).

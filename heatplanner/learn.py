@@ -184,6 +184,19 @@ def fit(rows):
             w = min(0.8, len(run) / 400)
             new["lwc_a"], new["lwc_b"] = round(blend(PRIOR["lwc_a"], f[0], w), 2), round(blend(PRIOR["lwc_b"], f[1], w), 3)
             notes.append("weather curve fitted: LWT = %.1f %+.2f x outdoor (r2 %.2f, %d running half-hours, weight %.0f%%)" % (f[0], f[1], f[2], len(run), 100 * w))
+        elif f and len(run) >= 80:
+            # too noisy to fit the slope (the room-modulation boost scatters LWT by several degrees), but the level is
+            # well determined: keep the prior slope and fit the intercept. On the owner's data this moved the curve up
+            # by ~9 C and cut the backtest kWh error from 6.2 to 3.5 kWh/day.
+            b = PRIOR["lwc_b"]
+            a = st.mean(y - b * x for x, y in zip(xs, ys))
+            if 25 < a < 55:
+                w = min(0.8, len(run) / 400)
+                new["lwc_a"], new["lwc_b"] = round(blend(PRIOR["lwc_a"], a, w), 2), b
+                notes.append("weather-curve slope too noisy to fit (r2 %.2f); fitted its level: LWT = %.1f %+.2f x outdoor while running "
+                             "(%d half-hours, weight %.0f%%)" % (f[2], a, b, len(run), 100 * w))
+            else:
+                notes.append("weather-curve fit rejected (a=%.1f b=%.2f r2=%.2f); kept prior" % f)
         elif f:
             notes.append("weather-curve fit rejected (a=%.1f b=%.2f r2=%.2f); kept prior" % f)
         ks = []
@@ -201,6 +214,22 @@ def fit(rows):
                 notes.append("radiator-output fit rejected (k=%.2f); kept prior" % k)
     else:
         notes.append("only %d running half-hours with LWT data; weather curve and radiator output kept at prior" % len(run))
+    # ---- how far above its setpoint the pump holds the room (needs the recorded pump setpoint)
+    hold = []
+    for i in range(4, len(rows)):
+        r = rows[i]
+        sp, room, hf = r.get("setpoint"), r.get("room"), r.get("heating")
+        if sp is None or room is None or hf is None or not 0.05 < hf < 0.95:
+            continue   # cycling = holding the room, not warming it up
+        if any(rows[j].get("setpoint") != sp for j in range(i - 4, i)):
+            continue   # setpoint must have been steady for 2 h
+        hold.append(room - sp)
+    info["hold_rows"] = len(hold)
+    if len(hold) >= 40:
+        o = max(0.0, min(1.5, st.median(hold)))
+        w = min(0.8, len(hold) / 200)
+        new["setpoint_overshoot_c"] = round(blend(PRIOR["setpoint_overshoot_c"], o, w), 2)
+        notes.append("room held %.2f C above the pump setpoint while cycling (median of %d half-hours, weight %.0f%%)" % (o, len(hold), 100 * w))
     # ---- how COP depends on compressor load and water temperature (from the HA-measured COP)
     pts = []
     for r in run:
@@ -267,7 +296,10 @@ def backtest(cfg, params, rows, max_days=14):
             continue
         blocks, offs = [], []
         for h in range(24):
-            tg = [r["target"] for r in by_hour[h] if r["target"] is not None]
+            # the pump's recorded setpoint when we have it; "target" (the schedule sensor) is only a fallback, and on
+            # some installs it is an old schedule that the pump no longer follows
+            tg = [r["setpoint"] for r in by_hour[h] if r.get("setpoint") is not None] or \
+                 [r["target"] for r in by_hour[h] if r["target"] is not None]
             blocks.append((h, h + 1, st.mean(tg) if tg else 18.0))
             of = [r["lwt_offset"] for r in by_hour[h] if r.get("lwt_offset") is not None]
             offs.append((h, h + 1, round(st.mean(of)) if of else 0))
@@ -317,7 +349,8 @@ def run_learn(cfg, ha=None):
     hist = prev.get("history", [])
     hist.append({"at": dt.datetime.now(LOCAL).isoformat(timespec="seconds"), "accepted": accepted,
                  "params": {k: new[k] for k in ("ua_kw_per_k", "gains_kw", "gains_solar", "c_kwh_per_k", "outdoor_bias_c",
-                                                 "lwc_a", "lwc_b", "k_emit_kw_per_k", "cop_load_slope", "cop_load_ref", "cop_lwt_scale")},
+                                                 "lwc_a", "lwc_b", "k_emit_kw_per_k", "cop_load_slope", "cop_load_ref", "cop_lwt_scale",
+                                                 "setpoint_overshoot_c")},
                  "mae_kwh_prev": so, "mae_kwh_new": sn, "days_used": info["days_used"]})
     data.save_json("params.json", {"params": new, "fitted_at": hist[-1]["at"], "info": info, "notes": notes,
                                    "backtest": backtest(cfg, new, rows), "history": hist[-60:]})

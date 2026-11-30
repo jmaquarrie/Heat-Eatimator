@@ -5,12 +5,15 @@
 #
 # Daikin cloud budget: about 200 calls a day, about 35 spare. This automation:
 #   * writes only when the planned value differs from the current setpoint by 0.5 C or more,
-#   * writes at most once every 55 minutes (mode: single + last_triggered check),
+#   * writes at most once every 25 minutes (mode: single + last_triggered check),
 #   * skips when the gateway reports fewer than 15 calls left today,
 #   * does nothing when the planner schedule has no active block (state off / no temperature).
-# Typical plans have 4-7 blocks, so that's 4-7 writes a day at most.
-# The hourly :05 trigger is a catch-up in case a change was skipped by the 55-minute rule; it
-# costs nothing when the setpoint already matches.
+# Typical plans have 4-7 blocks plus a few Hermes adjustments, so roughly 4-10 writes a day; the
+# 25-minute rule caps the worst case at about 58.
+# The :05 and :35 triggers are catch-ups in case a change was skipped by the 25-minute rule (e.g. Hermes
+# adjusting just after a block change); they cost nothing when the setpoint already matches. The planner's
+# Now screen shows "syncs at HH:MM" from this automation's last_triggered, so keep its entity id
+# (automation.heat_planner_thermostat) or set entities.thermostat_automation in Settings.
 
 alias: Heat planner -> thermostat
 description: Follow schedule.heat_pump_planner on the Altherma room setpoint (rate limited).
@@ -23,6 +26,8 @@ triggers:
     attribute: temperature
   - trigger: time_pattern
     minutes: "5"
+  - trigger: time_pattern
+    minutes: "35"
 conditions:
   - condition: template
     value_template: >
@@ -35,7 +40,7 @@ conditions:
   - condition: template
     value_template: >
       {% set last = this.attributes.last_triggered %}
-      {{ last is none or (now() - last).total_seconds() > 3300 }}
+      {{ last is none or (now() - last).total_seconds() > 1500 }}
   - condition: template
     value_template: >
       {{ states('sensor.altherma_gateway_ratelimit_remaining_day') | float(99) >= 15 }}

@@ -54,6 +54,24 @@ Add its entities to `/opt/heatplanner/data/config.json`:
 into Cosy, Standard and Peak, with its cost at your rates. `grid_power` (W, positive = importing)
 appears as a live chip.
 
+### Savings
+More → **Savings** (`/#savings`) shows what the meters recorded over the last 7 days against the 7 before:
+- cost a day;
+- heating adjusted for weather (pump kWh ÷ (inside − outside));
+- the house's always-on load;
+- energy bought outside Cosy and what it cost above Cosy prices;
+- the hot-water share in Cosy;
+- room above setpoint;
+- hourly bars of full-price import and hot water;
+- a 14-day table.
+
+Below the figures is a list of **recommendations**, ranked by estimated £ a day, each with its evidence and who acts.
+Until Hermes reviews, built-in suggestions computed from the same data are shown. Hermes rewrites the list every
+Sunday (`agent.weekly_review_day` / `weekly_review_time`; the planner wakes it through the webhook). Mark items
+**Trying it**, **Done** or **Not for me**; the status carries over between reviews, and Hermes measures what worked.
+How Hermes does this, and how it keeps its memory, is in `HERMES_WEEKLY_REVIEW.md`. API: `GET /api/insights`,
+`POST /api/recommendations/status` (write key).
+
 ### Settings
 Settings is its own page: the gear button in the header (or `#settings`, the desktop nav, or More on phones)
 replaces the dashboard with the settings, and **← Back to dashboard** returns. It exposes about 80 factors in groups:

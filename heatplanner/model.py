@@ -95,7 +95,7 @@ DEFAULT_CONFIG = {
     "fire": {"weekdays": [5, 6], "from": 18.0, "to": 23.0, "extra_gain_kw": 1.0},
     # setpoints tried run from comfort.min_setpoint_c to max_setpoint_c in setpoint_step; the planner only moves
     # away from your routine if the optimised plan scores at least min_gain_points better (routine = 100)
-    "optimiser": {"setpoint_step": 0.5, "min_gain_points": 0.5, "passes": 4},
+    "optimiser": {"setpoint_step": 0.5, "min_gain_points": 0.5, "passes": 4, "cosy_rises_only": True},
     # "Steady low-flow": hold the house at a steady temperature with the water as cool as allowed (owner's finding:
     # -10 offset, 19.5 overnight, 20 by day used far less energy than setback-and-recover)
     "steady_low_flow": {"night_c": 19.5, "day_c": 20.0},
@@ -428,6 +428,39 @@ def evaluate(cfg, params, ctx, fixed, values, use_battery=True, trace=False, off
     return simulate(cfg, params, plan, ctx, use_battery, trace)
 
 
+def cosy_rises_only(cfg):
+    return bool(cfg.get("optimiser", {}).get("cosy_rises_only", True))
+
+
+def rise_blocks(cfg):
+    """Which blocks may raise the setpoint: those overlapping a Cosy window. Elsewhere the planner may only hold
+    or lower it (heat is cheapest in Cosy, so any warm-up has to be bought there)."""
+    return [any(x < b and a < y for x, y in cfg["tariff"]["cosy"]) for a, b in cfg["blocks"]]
+
+
+def enforce_cosy_rises(cfg, values, prev, preheat=False):
+    """Make a setpoint list obey the Cosy-rises rule. prev = the setpoint in force just before the first block.
+    A block outside Cosy can't be above the block before it: it is clipped down, or with preheat the warm-up is
+    moved back into the latest earlier Cosy block of the day (if there is one)."""
+    if not cosy_rises_only(cfg):
+        return list(values)
+    ok = rise_blocks(cfg)
+    v = list(values)
+    for i in range(len(v)):
+        before = v[i - 1] if i else prev
+        if ok[i] or v[i] <= before:
+            continue
+        j = max((k for k in range(i) if ok[k]), default=None) if preheat else None
+        if j is None:
+            v[i] = before
+        else:
+            for k in range(j, i):
+                v[k] = max(v[k], v[i])
+    if preheat:   # raising an earlier block can leave a later one in breach; settle by clipping
+        v = enforce_cosy_rises(cfg, v, prev)
+    return v
+
+
 def setpoint_candidates(cfg):
     c, st = cfg["comfort"], cfg.get("optimiser", {}).get("setpoint_step", 0.5) or 0.5
     if cfg.get("optimiser", {}).get("candidates"):        # legacy explicit list
@@ -466,7 +499,13 @@ def optimise(cfg, params, ctx, fixed, starts, use_battery=True, passes=4, offset
     ocands = offset_cands if offset_cands is not None else offset_candidates(cfg)
     n = len(cfg["blocks"])
     ev = lambda v, o: evaluate(cfg, params, ctx, fixed, v, use_battery, offsets=o, fixed_off=fixed_off)["total"]
-    pairs = [(list(st), list(offsets) if offsets is not None else None) for st in starts]
+    # Cosy-rises rule: every candidate is projected onto it, and raising a Cosy block also tries carrying the new
+    # value through the hold-only blocks after it (otherwise those could never follow it up)
+    rule = cosy_rises_only(cfg)
+    prev0 = fixed[-1][2] if fixed else None
+    ok = rise_blocks(cfg)
+    fix = (lambda v: enforce_cosy_rises(cfg, v, prev0)) if rule and prev0 is not None else (lambda v: v)
+    pairs = [(fix(list(st)), list(offsets) if offsets is not None else None) for st in starts]
     if tune_offsets and offsets is not None and ocands:
         lo, hi = min(ocands), max(ocands)
         picks = [0, len(ocands) // 4, len(ocands) // 2, (3 * len(ocands)) // 4][:max(0, offset_starts)]
@@ -482,10 +521,18 @@ def optimise(cfg, params, ctx, fixed, starts, use_battery=True, passes=4, offset
                 for cand in cands:
                     if cand == vals[i]:
                         continue
-                    trial = vals[:i] + [cand] + vals[i + 1:]
-                    s_ = ev(trial, offs)
-                    if s_ < best - 1e-6:
-                        best, vals[i], improved = s_, cand, True
+                    trials = [fix(vals[:i] + [cand] + vals[i + 1:])]
+                    if rule and ok[i] and cand > vals[i]:
+                        j = i + 1
+                        while j < n and not ok[j]:
+                            j += 1
+                        trials.append(fix(vals[:i] + [cand] * (j - i) + vals[j:]))
+                    for trial in trials:
+                        if trial == vals:
+                            continue
+                        s_ = ev(trial, offs)
+                        if s_ < best - 1e-6:
+                            best, vals, improved = s_, trial, True
                 if tune_offsets and offs is not None:
                     for cand in ocands:
                         if cand == offs[i]:

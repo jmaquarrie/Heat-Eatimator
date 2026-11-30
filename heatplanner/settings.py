@@ -87,6 +87,7 @@ SECTIONS = [
         ("params.terminal_cop", "num", "Efficiency for valuing end-of-day heat", "COP", 1.5, 7, 0.1, ""),
     ]},
     {"id": "planner", "title": "Planner", "intro": "How the optimiser searches and when it changes your routine.", "fields": [
+        ("optimiser.cosy_rises_only", "bool", "Only raise the temperature in Cosy windows", "", None, None, None, "On: the optimiser (and Hermes's AI routine) may only raise the setpoint in blocks that overlap a Cosy window; elsewhere it can hold or lower it. Warm-ups are bought at the cheap rate. Your own routine and your hand edits aren't restricted. Turn off to let the optimiser raise it at any time."),
         ("optimiser.min_gain_points", "num", "Only change my routine for at least", "points", 0, 20, 0.1, "Keep your routine unless the optimised plan scores this much better (routine = 100)."),
         ("optimiser.setpoint_step", "num", "Setpoint step", "°C", 0.5, 1, 0.5, "0.5 = try every half degree."),
         ("optimiser.passes", "int", "Search effort", "passes", 1, 8, 1, "More passes = slower but more thorough."),

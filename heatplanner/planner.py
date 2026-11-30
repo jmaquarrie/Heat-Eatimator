@@ -157,7 +157,18 @@ def make_ctx(ha, cfg, params, now=None, wx=None, room=None, soc=None):
     return ctx, [(t, v["t"]) for t, v in wx]
 
 
-def strategies(cfg, ctx, current_vals):
+def strategies(cfg, ctx, current_vals, prev=None):
+    """Reference strategies. With the Cosy-rises rule on (and prev, the setpoint in force at midnight, known) the
+    generated ones warm up in Cosy instead; your routine is left exactly as it is, since it's the baseline."""
+    out = _strategies(cfg, ctx, current_vals)
+    if prev is not None and model.cosy_rises_only(cfg):
+        for k in out:
+            if k != "Current routine":
+                out[k] = model.enforce_cosy_rises(cfg, out[k], prev, preheat=True)
+    return out
+
+
+def _strategies(cfg, ctx, current_vals):
     steady = [cfg["comfort"]["target_c"]] * len(cfg["blocks"])
     cosy_only = []
     for (a, b), v in zip(cfg["blocks"], current_vals):
@@ -216,7 +227,7 @@ def build_plan(ha, cfg, params, now=None, wx=None):
     def summary(vals, offs, r):
         return {"values": vals, "offsets": offs, **{k: r[k] for k in SUMMARY_KEYS}}
 
-    strat = strategies(cfg, ctx, current)
+    strat = strategies(cfg, ctx, current, prev=fixed[-1][2])
     low_offs = [ocands[0]] * len(cfg["blocks"]) if use_off and ocands else cur_offs   # coolest water allowed
     results = {}
     for name, vals in strat.items():
@@ -546,8 +557,8 @@ def build_outlook(ha, cfg, params, wx, start, chosen_vals, cur_off=None, ocands=
                               soc=ol.get("start_battery_kwh", cfg["battery"]["reserve_kwh"] + 3))
             fixed = model.blocks_from_values(cfg, steady)
             fixed_off = model.blocks_from_values(cfg, offs0) if use_off else None
-            slf = strategies(cfg, ctx, routine)["Steady low-flow"]
-            vals, offs, _ = model.optimise(cfg, params, ctx, fixed, [steady, slf], passes=3, offsets=offs0, fixed_off=fixed_off,
+            slf = strategies(cfg, ctx, routine, prev=fixed[-1][2])["Steady low-flow"]
+            vals, offs, _ = model.optimise(cfg, params, ctx, fixed, [model.enforce_cosy_rises(cfg, steady, fixed[-1][2], preheat=True), slf], passes=3, offsets=offs0, fixed_off=fixed_off,
                                            tune_offsets=use_off, offset_cands=ocands, offset_starts=2)
             r = model.evaluate(cfg, params, ctx, fixed, vals, offsets=offs, fixed_off=fixed_off)
             cur = model.evaluate(cfg, params, ctx, fixed, routine, offsets=offs0, fixed_off=fixed_off)

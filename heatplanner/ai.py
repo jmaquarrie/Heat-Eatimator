@@ -89,6 +89,16 @@ def set_routine(ha, cfg, plan, date_iso, values, offsets=None, reason="", apply=
     for i, (x, y) in enumerate(zip(b["values"], values)):
         if abs(x - y) > lim + 1e-9:
             raise ValueError("%02d:00 block is %.1f° from the Optimised plan; the limit is %.1f°" % (cfg["blocks"][i][0], abs(x - y), lim))
+    if model.cosy_rises_only(cfg):     # same rule as the optimiser: warm-ups only in blocks overlapping Cosy
+        ok = model.rise_blocks(cfg)
+        prev = plan["sim"]["fixed"][-1][2] if date_iso == plan.get("for_date") and plan.get("sim") else None
+        for i in range(len(values)):
+            before = values[i - 1] if i else prev
+            if i in b["ended_blocks"] or ok[i] or before is None:
+                continue
+            if values[i] > before + 1e-9:
+                raise ValueError("%02d:00 block raises the setpoint (%.1f° to %.1f°) outside a Cosy window; warm-ups must happen in a "
+                                 "Cosy block (the owner can turn this rule off in Settings)" % (cfg["blocks"][i][0], before, values[i]))
     inf = b["in_force"]
     for i in b["ended_blocks"]:     # today: blocks that have ended keep what was in force
         if values[i] != inf["values"][i] or (offsets and inf["offsets"] and offsets[i] != inf["offsets"][i]):

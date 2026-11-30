@@ -53,7 +53,10 @@ Blocks that have already ended must be sent unchanged; the API refuses otherwise
 - At most **2.0 °C** change per block versus what's in force (`agent.max_setpoint_change_c`).
 - At most **8** agent adjustments a day (`agent.max_adjustments_per_day`), and at least **20 min** apart
   (`agent.min_minutes_between`).
-- Only blocks that haven't ended. Setpoints 16–22 °C, offsets within the configured range.
+- Only blocks that haven't ended.
+- While `optimiser.cosy_rises_only` is on (the default), an AI routine may raise the setpoint only in blocks
+  that overlap a Cosy window (04–07, 13–16, 22–24 by default). Elsewhere it can hold or lower the setpoint.
+  Breaking this returns a 400 error with the reason. Setpoints 16–22 °C, offsets within the configured range.
 - Writes only `schedule.heat_pump_planner`, never the live schedule `schedule.heat_pump_schedule_2`.
 - Each push becomes up to two Daikin writes, via the owner's HA automations. Keep an eye on
   `live.api_budget` and skip adjustments below about 25 calls left.

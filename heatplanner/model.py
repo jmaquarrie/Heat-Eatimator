@@ -112,7 +112,8 @@ DEFAULT_CONFIG = {
     "lwt_offset": {"enabled": True, "min": -10, "max": 5, "step": 1, "write_cost_gbp": 0.01},
     # limits on what Hermes may change on its own (see agent.py / ai.py)
     "agent": {"max_adjustments_per_day": 8, "min_minutes_between": 20, "max_setpoint_change_c": 2.0,
-              "ai_max_deviation_c": 3.0, "webhook_url": "", "checkin_times": []},
+              "ai_max_deviation_c": 3.0, "webhook_url": "", "checkin_times": [],
+              "weekly_review_day": 6, "weekly_review_time": "18:00"},   # Sunday: Hermes rewrites the Savings recommendations
     "publish_sensors": True,   # write sensor.heatplanner_* states into HA after each plan (read-only for HA, safe to disable)
 }
 

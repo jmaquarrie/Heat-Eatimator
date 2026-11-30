@@ -266,6 +266,40 @@ class Offline(unittest.TestCase):
         self.assertGreater(new["lwc_a"], model.DEFAULT_PARAMS["lwc_a"] + 3, notes)
         self.assertGreater(new["setpoint_overshoot_c"], 0.25)
 
+    def test_savings_insights_and_recommendations(self):
+        from heatplanner import insights
+        self.addCleanup(lambda: [os.path.exists(data.path(f)) and os.remove(data.path(f)) for f in (insights.STORE, insights.HISTORY)])
+        v = insights.view()
+        self.assertEqual(v["recommendations"]["source"], "builtin")
+        self.assertTrue(v["recommendations"]["items"])
+        m = v["metrics"]
+        self.assertEqual(len(m["import_outside_cosy_by_hour"]), 24)
+        self.assertIn("base_load_kw", m)
+        first = v["recommendations"]["items"][0]["id"]
+        insights.set_status(first, "done", "fixed the fridge")
+        self.assertEqual({i["id"]: i["status"] for i in insights.view()["recommendations"]["items"]}[first], "done")
+        with self.assertRaises(ValueError):
+            insights.set_status(first, "maybe")
+        good = {"summary": "Mild week; hot water still reheats at 02:00, which is the easiest win.",
+                "items": [{"id": first, "title": "Same item, rewritten", "detail": "A detail that is long enough to pass.",
+                           "evidence": "1.4 kWh/day outside Cosy", "category": "hot_water", "action_by": "you", "saving_gbp_day": 0.11,
+                           "confidence": "measured"},
+                          {"id": "new-idea", "title": "Another idea", "detail": "Another detail long enough to pass.",
+                           "evidence": "model", "category": "heating", "action_by": "installer", "saving_gbp_day": None, "confidence": "estimate"}]}
+        for bad in ({**good, "summary": "x"}, {**good, "items": []},
+                    {**good, "items": [dict(good["items"][0], evidence="")]},
+                    {**good, "items": [dict(good["items"][0], category="magic")]},
+                    {**good, "items": [good["items"][0], good["items"][0]]}):
+            with self.assertRaises(ValueError):
+                insights.save_from_agent(bad)
+        insights.save_from_agent(good)
+        r = insights.view()["recommendations"]
+        self.assertEqual(r["source"], "hermes")
+        self.assertFalse(r["stale"])
+        self.assertEqual({i["id"]: i["status"] for i in r["items"]}, {first: "done", "new-idea": "open"})   # owner status kept
+        insights.save_from_agent(good)
+        self.assertEqual(len(insights.history()), 1)      # previous week archived
+
     def test_sync_estimate(self):
         import datetime as dt
         from heatplanner import server

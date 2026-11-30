@@ -297,6 +297,19 @@ Changes:
   schedule, so backtests were using the wrong setpoints. Backtests prefer `setpoint`.
 - **`house_cost`** is now the cost of a house-only run (same battery rules, no heat pump); `heating_cost` = grid − house.
 
+## Update 1 Dec: Savings dashboard and Hermes's weekly review
+- `heatplanner/insights.py`: weekly metrics measured from `obs.json` (cost, weather-adjusted heating, base load, import
+  outside Cosy by hour, hot-water timing, overshoot, LWT above the curve, COP) and the recommendations store
+  (`recommendations.json`, history in `recommendations_history.json`). Built-in suggestions are shown until Hermes posts.
+- Endpoints:
+  - `GET /api/insights`;
+  - `POST /api/recommendations/status` (write key);
+  - `GET /api/agent/insights`;
+  - `POST /api/agent/recommendations`.
+- `agent.checkin_loop` sends `{"type":"weekly_review"}` to the webhook on `agent.weekly_review_day` (6 = Sunday) at
+  `agent.weekly_review_time` (18:00). Both are in Settings → Hermes.
+- **Hermes setup:** read `HERMES_WEEKLY_REVIEW.md` and create the memory files it describes in the `heatpump` profile.
+
 ## 4. What the owner still has to do in HA
 1. Review and paste `deploy/ha/planner_to_thermostat.yaml` (setpoint → `climate.altherma_room_temperature`).
 2. Review and paste `deploy/ha/planner_offset_to_daikin.yaml` (lwt_offset → `climate.altherma_leaving_water_offset`).

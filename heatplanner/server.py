@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-from . import agent, ai, data, model, planner, revisions, settings
+from . import agent, ai, data, insights, model, planner, revisions, settings
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 CTYPES = {".png": "image/png", ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
@@ -705,6 +705,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, json.dumps(recent_log()), "application/json")
             if p == "/api/settings":
                 return self.send(200, json.dumps(settings.get_settings()), "application/json")
+            if p == "/api/insights":   # Savings page: measured weekly metrics + recommendations
+                return self.send(200, json.dumps(insights.view()), "application/json")
             if p == "/api/revisions":
                 from urllib.parse import parse_qs
                 return self.send(200, json.dumps(revisions.for_date((parse_qs(u.query).get("date") or [dt.date.today().isoformat()])[0])), "application/json")
@@ -767,6 +769,10 @@ class H(BaseHTTPRequestHandler):
                                         "limits": {"ai_max_deviation_c": (cfg.get("agent") or {}).get("ai_max_deviation_c", 3.0)}}), "application/json"
             except (ValueError, StopIteration) as e:
                 return 400, json.dumps({"error": str(e) or "no such day"}), "application/json"
+        if p == "/api/agent/insights":   # weekly savings review input (HERMES_WEEKLY_REVIEW.md)
+            v = insights.view()
+            return 200, json.dumps(dict(v, history=insights.history()[-8:], guide="HERMES_WEEKLY_REVIEW.md",
+                                        params={k: v_ for k, v_ in data.load_params().items() if k != "cop_measured"})), "application/json"
         if p == "/api/agent/inbox":
             since = int((q.get("since") or [agent.status_cursor()])[0] or 0)
             msgs = agent.chat_since(since, "you")
@@ -792,6 +798,14 @@ class H(BaseHTTPRequestHandler):
         if not plan:
             return 404, json.dumps({"error": "no plan yet"}), "application/json"
         try:
+            if p == "/api/agent/recommendations":
+                rec = insights.save_from_agent(body)
+                top = [i for i in rec["items"] if i.get("saving_gbp_day")][:3]
+                txt = "Weekly savings review updated. " + rec["summary"] + ("\nTop items: " + "; ".join(
+                    "%s (about £%.2f a day)" % (i["title"], i["saving_gbp_day"]) for i in top) if top else "")
+                agent.chat_add("hermes", txt, kind="update", meta={"recommendations": rec["week_of"]})
+                _log("recommendations_updated", items=len(rec["items"]))
+                return 200, json.dumps({"ok": True, "week_of": rec["week_of"], "items": len(rec["items"])}), "application/json"
             if p == "/api/agent/routine/evaluate":
                 return 200, json.dumps(ai.evaluate(cfg, plan, body.get("date"), body.get("values"), body.get("offsets"))), "application/json"
             if p == "/api/agent/routine":
@@ -855,6 +869,13 @@ class H(BaseHTTPRequestHandler):
                     code, out, _ = start_rerun()
                     res["replan"] = json.loads(out)
                 return self.send(200, json.dumps(res), "application/json")
+            if p == "/api/recommendations/status":   # the owner marks a savings recommendation done / dismissed
+                try:
+                    s = insights.set_status(str(body.get("id", "")), body.get("status"), body.get("note"))
+                except ValueError as e:
+                    return self.send(400, json.dumps({"error": str(e)}), "application/json")
+                _log("recommendation_status", id=body.get("id"), status=body.get("status"))
+                return self.send(200, json.dumps(s), "application/json")
             if p == "/api/ai/apply":   # the owner accepts Hermes's suggested AI routine
                 plan = data.load_json("plan_latest.json", None)
                 try:

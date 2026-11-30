@@ -103,6 +103,8 @@ SECTIONS = [
         ("agent.max_setpoint_change_c", "num", "Largest change per block", "°C", 0, 5, 0.5, ""),
         ("agent.checkin_times", "times", "Wake Hermes at", "", None, None, None, "e.g. 07:00, 12:30, 16:30 (needs the webhook below)."),
         ("agent.ai_max_deviation_c", "num", "AI routine: largest difference from Optimised", "°C", 0, 6, 0.5, "How far Hermes's AI routine may move any block from the Optimised plan."),
+        ("agent.weekly_review_day", "int", "Weekly savings review: day", "", 0, 6, 1, "0 = Monday … 6 = Sunday. Hermes is woken (webhook) to rewrite the Savings recommendations."),
+        ("agent.weekly_review_time", "text", "Weekly savings review: time", "", None, None, None, "HH:MM, local time, e.g. 18:00."),
         ("agent.webhook_url", "text", "Hermes webhook URL", "", None, None, None, "Optional. The planner POSTs chat messages and check-ins here."),
     ]},
     {"id": "entities", "title": "Home Assistant entities", "intro": "Which sensors the planner reads. The schedules it writes to can't be changed here.", "fields": [
@@ -265,6 +267,10 @@ def parse(path, raw):
     v = str(raw).strip()
     if path == "agent.webhook_url" and v and not v.startswith(("http://", "https://")):
         raise ValueError("Webhook URL must start with http:// or https://")
+    if path == "agent.weekly_review_time":
+        import re
+        if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", v):
+            raise ValueError("Weekly review time must be HH:MM, e.g. 18:00")
     return v
 
 

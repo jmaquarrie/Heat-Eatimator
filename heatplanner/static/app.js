@@ -104,6 +104,7 @@ async function loadAll() {
   render();
   loadStatus();
   api("/api/actuals").then((a) => { S.actuals = a; renderActuals(); renderMeter(); }).catch(() => { renderMeter(); });
+  loadSavings();
 }
 async function loadStatus() {
   try { S.status = await api("/api/status"); } catch (e) { S.status = { available: false, error: String(e.message) }; }
@@ -1019,6 +1020,58 @@ function renderMeter() {
 }
 
 /* ---------------------------------------------------------------- history */
+/* ---------------------------------------------------------------- savings */
+const ACTOR = { you: "You", installer: "Installer", planner: "Planner", hermes: "Hermes" };
+const ST_LABEL = { open: "Open", in_progress: "Trying it", done: "Done", dismissed: "Dismissed" };
+async function loadSavings() {
+  try { S.ins = await api("/api/insights"); } catch (e) { S.ins = { error: e.message }; }
+  renderSavings();
+}
+function renderSavings() {
+  const v = S.ins;
+  if (!v || !$("#sv-recs")) return;
+  if (v.error) { $("#sv-recs").innerHTML = '<p class="muted">Couldn\'t load savings data: ' + esc(v.error) + "</p>"; return; }
+  const m = v.metrics, rec = v.recommendations;
+  const when = rec.updated_at ? new Date(rec.updated_at).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" }) : null;
+  $("#sv-sub").innerHTML = (m.from ? "Measured " + esc(dateOf(m.from).toLocaleDateString("en-GB", { day: "numeric", month: "short" })) + " to " + esc(dateOf(m.to).toLocaleDateString("en-GB", { day: "numeric", month: "short" })) + ". " : "") +
+    (rec.source === "hermes" ? "Recommendations reviewed by Hermes on " + esc(when) + (rec.stale ? ' <span class="tag warn">overdue: ' + rec.age_days + " days old</span>" : "") + "." : "Built-in suggestions from your data; Hermes rewrites these every Sunday.");
+  const sum = $("#sv-summary");
+  sum.hidden = !rec.summary;
+  if (rec.summary) sum.innerHTML = '<div class="sv-who">' + AI_ICON + " <b>Hermes's weekly review</b></div><p>" + esc(rec.summary) + "</p>";
+  const pct = (a, b) => (a != null && b != null && b ? Math.round(100 * (a - b) / b) : null);
+  const dc = pct(m.cost_gbp_day, m.cost_gbp_day_prev), wa = m.heating_change_pct_weather_adjusted;
+  const arrow = (x, goodDown = true) => x == null ? "" : '<span class="d ' + ((x < 0) === goodDown ? "up-good" : "up-bad") + '">' + (x < 0 ? "▼ " : "▲ ") + Math.abs(x) + "%</span>";
+  $("#sv-tiles").innerHTML = [
+    tile("Electricity a day", m.cost_gbp_day != null ? gbp(m.cost_gbp_day) : "–", (arrow(dc) + " vs previous week" + (m.outdoor_c != null ? " · " + deg(m.outdoor_c) + " outside (was " + deg(m.outdoor_c_prev) + ")" : ""))),
+    tile("Heating, weather-adjusted", m.heat_kwh_per_kday != null ? m.heat_kwh_per_kday.toFixed(2) + " kWh/°C·day" : "–", wa != null ? arrow(wa) + " vs previous week" : "pump kWh ÷ (inside − outside)"),
+    tile("House always-on load", m.base_load_kw != null ? m.base_load_kw.toFixed(2) + " kW" : "–", "setting " + (m.base_load_setting_kw ?? "–") + " kW · grid minus pump"),
+    tile("Bought outside Cosy", m.noncosy_kwh_day != null ? m.noncosy_kwh_day.toFixed(1) + " kWh/day" : "–", m.noncosy_premium_gbp_day != null ? gbp(m.noncosy_premium_gbp_day) + " a day more than at Cosy prices" : ""),
+    tile("Hot water in Cosy", m.hot_water_cosy_share != null ? Math.round(100 * m.hot_water_cosy_share) + "%" : "–", m.water_kwh_day != null ? m.water_kwh_day.toFixed(1) + " kWh a day" : ""),
+    tile("Room above setpoint", m.room_above_setpoint_c != null ? "+" + m.room_above_setpoint_c.toFixed(2) + "°" : "–", m.room_above_setpoint_c != null ? "while the pump cycles" : "needs a week of recorded pump setpoint"),
+  ].join("");
+  const items = rec.items.slice().sort((a, b) => (a.status === "done" || a.status === "dismissed") - (b.status === "done" || b.status === "dismissed") || (b.saving_gbp_day || 0) - (a.saving_gbp_day || 0));
+  const openSum = items.filter((i) => i.status === "open" || i.status === "in_progress").reduce((s, i) => s + (i.saving_gbp_day || 0), 0);
+  $("#sv-recs").innerHTML = (openSum > 0 ? '<p class="sv-total">Open items add up to about <b>' + gbp(openSum) + " a day</b> (≈ " + gbp(openSum * 30) + " a month). Estimates, not promises.</p>" : "") +
+    items.map((i) => '<article class="sv-rec st-' + i.status + (rec.source === "hermes" ? " ai" : "") + '" data-rec="' + esc(i.id) + '">' +
+      '<div class="sv-top"><h4>' + esc(i.title) + "</h4>" + (i.saving_gbp_day != null ? '<span class="sv-save">≈ ' + gbp(i.saving_gbp_day) + "/day</span>" : '<span class="sv-save none">' + esc(i.confidence) + "</span>") + "</div>" +
+      '<div class="sv-meta"><span class="tag">' + esc(ACTOR[i.action_by] || i.action_by) + '</span><span class="tag">' + esc(i.confidence) + "</span>" + (i.status !== "open" ? '<span class="tag st">' + esc(ST_LABEL[i.status]) + "</span>" : "") + "</div>" +
+      "<p>" + esc(i.detail) + '</p><p class="sv-ev"><b>Evidence:</b> ' + esc(i.evidence) + "</p>" +
+      '<div class="sv-act">' + (i.status === "open" ? '<button type="button" class="btn ghost sm" data-st="in_progress">Trying it</button><button type="button" class="btn ghost sm" data-st="done">Done</button><button type="button" class="btn ghost sm" data-st="dismissed">Not for me</button>' : '<button type="button" class="btn ghost sm" data-st="open">Reopen</button>' + (i.status === "in_progress" ? '<button type="button" class="btn ghost sm" data-st="done">Done</button>' : "")) + "</div></article>").join("");
+  const bars = (el, arr, scale) => { el.innerHTML = arr.map((x, h) => '<i class="' + (tariff(h + 0.25).slot === "cosy" ? "cz" : "") + '" style="--h:' + Math.min(100, scale ? 100 * x / scale : 0).toFixed(1) + '%" title="' + hh(h) + ": " + x.toFixed(2) + ' kWh"></i>').join(""); };
+  const mx = Math.max(0.05, ...m.import_outside_cosy_by_hour, ...m.hot_water_by_hour);
+  bars($("#sv-imp"), m.import_outside_cosy_by_hour, mx); bars($("#sv-water"), m.hot_water_by_hour, mx);
+  $("#sv-days").innerHTML = "<thead><tr><th>Day</th><th class=r>Outside</th><th class=r>Room</th><th class=r>Pump kWh</th><th class=r>Hot water</th><th class=r>Grid kWh</th><th class=r>Outside Cosy</th><th class=r>Cost</th></tr></thead><tbody>" +
+    m.daily.slice().reverse().map((d) => "<tr><td>" + esc(dateOf(d.date).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" })) + "</td><td class=r>" + (d.outdoor != null ? deg(d.outdoor) : "–") + "</td><td class=r>" + (d.room != null ? deg(d.room) : "–") + "</td><td class=r>" + d.heat_kwh.toFixed(1) + "</td><td class=r>" + d.water_kwh.toFixed(1) + "</td><td class=r>" + (d.grid_kwh != null ? d.grid_kwh.toFixed(1) : "–") + "</td><td class=r>" + (d.noncosy_kwh != null ? d.noncosy_kwh.toFixed(1) : "–") + "</td><td class=r>" + (d.cost_gbp != null ? gbp(d.cost_gbp) : "–") + "</td></tr>").join("") + "</tbody>";
+}
+function wireSavings() {
+  $("#sv-recs").addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-st]"); if (!b) return;
+    const id = b.closest("[data-rec]").dataset.rec;
+    b.disabled = true;
+    try { await api("/api/recommendations/status", { id, status: b.dataset.st }); await loadSavings(); }
+    catch (err) { b.disabled = false; alert("Couldn't save: " + err.message); }
+  });
+}
 function renderHistory() {
   const idx = S.idx.slice().reverse();
   const scored = idx.filter((i) => i.score != null);
@@ -1277,7 +1330,7 @@ function wireTabs() {
 }
 let rz = null, wasMobile = MOBILE();
 addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() => { if (MOBILE() !== wasMobile) { wasMobile = MOBILE(); setTab(document.body.dataset.tab, false); } else drawCharts(); }, 150); });
-wireTheme(); wireEditor(); wireOcc(); wireTabs(); wireChat(); wireSettings();
+wireTheme(); wireEditor(); wireOcc(); wireTabs(); wireChat(); wireSettings(); wireSavings();
 loadAll().catch((e) => { $("#loading").textContent = "Could not load the plan: " + e.message; });
 setInterval(loadStatus, 60000);
 setInterval(() => { if (!S.edit && document.visibilityState === "visible" && !$("#dlg").open) loadAll(); }, 300000);

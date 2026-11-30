@@ -27,6 +27,8 @@ files or git.
 | GET | `/api/agent/inbox` | The owner's chat messages not yet read, which are then marked read. Add `?peek=1` to look without marking, or `?since=<id>`. |
 | POST | `/api/agent/project` | `{"values":[7], "offsets":[7]}`: simulate the rest of today from the **measured room temperature now**. Omit both to project what's in force. Read-only. |
 | POST | `/api/agent/suggest` | `{}`: the planner re-optimises today's blocks that haven't ended, from the measured state now. Returns current vs suggested values, a plain list of changes, and the electricity saving. Read-only. |
+| GET | `/api/agent/insights` | Weekly savings review input: measured metrics, current recommendations with the owner's statuses, past reviews. See **HERMES_WEEKLY_REVIEW.md**. |
+| POST | `/api/agent/recommendations` | `{"summary":"…","items":[…]}`: rewrite the Savings page recommendations (weekly, Sunday). Validated; keeps the owner's statuses by `id`. See HERMES_WEEKLY_REVIEW.md. |
 | POST | `/api/agent/adjust` | `{"values":[7], "offsets":[7], "reason":"…"}`: apply to the rest of today, within the guard rails. Writes `schedule.heat_pump_planner`, records a revision, and posts a "Change made" update to the chat with the reason and the projected effect. With the Cosy-rises rule on, raising a block outside Cosy above what's in force is refused (400), unless the body has `"override_cosy_rule": true`. Use that only for a real comfort problem and say why in the reason; the chat update flags the override. `/api/agent/suggest` never proposes such a raise. |
 | POST | `/api/agent/message` | `{"text":"…", "kind":"message"\|"update", "title":"…", "read_upto":<id>}`: reply in chat, or post a written update that isn't tied to an adjustment. |
 

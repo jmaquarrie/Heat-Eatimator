@@ -315,9 +315,17 @@ def checkin_loop(get_cfg):
             cfg = get_cfg()
             now = now_local()
             key = now.strftime("%Y-%m-%d %H:%M")
-            if now.strftime("%H:%M") in settings(cfg)["checkin_times"] and key not in done:
+            g = settings(cfg)
+            if now.strftime("%H:%M") in g["checkin_times"] and key not in done:
                 done.add(key)
                 notify(cfg, {"type": "checkin", "at": now.isoformat(timespec="minutes"), "state_url": "/api/agent/state"})
+            wk = "weekly " + now.strftime("%Y-%m-%d")
+            if now.weekday() == int(g.get("weekly_review_day", 6)) and now.strftime("%H:%M") == g.get("weekly_review_time", "18:00") \
+                    and wk not in done:
+                done.add(wk)   # the weekly savings review: see HERMES_WEEKLY_REVIEW.md
+                notify(cfg, {"type": "weekly_review", "at": now.isoformat(timespec="minutes"),
+                             "insights_url": "/api/agent/insights", "post_url": "/api/agent/recommendations",
+                             "instructions": "HERMES_WEEKLY_REVIEW.md"})
         except Exception:
             pass
         time.sleep(20)

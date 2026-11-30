@@ -249,6 +249,36 @@ old code).
 - `planner.strategies(..., prev=)` applies the rule to the generated strategies. The routine is left alone.
 - `ai.set_routine` refuses a rise outside Cosy while the rule is on.
 
+## Update 30 Nov (later): fixes from the owner's issues file
+1. **Setpoints below `comfort.min_setpoint_c`:**
+   - Cause: optimiser start values (your routine contains 18.0) were never clamped, and the Cosy-rule clip carried
+     tonight's 18.0 (from the schedule in force) forward.
+   - Fix: `model.clamp_setpoints()` snaps every candidate, start and generated strategy to [min, max], and
+     `enforce_cosy_rises` floors at the minimum. `build_plan` clamps and logs a `warning` event to `log.jsonl` if
+     Optimised ever comes out below the minimum.
+   - Stored pinned edits and AI routines are clamped rather than rejected, so a later change to min/max can't break
+     the 22:00 run.
+   - Test: `test_min_setpoint_is_a_hard_floor`, with the rule on and off.
+   - The sleep and away floors are comfort-penalty floors, not setpoint limits; the Settings help now says so.
+2. **House load:**
+   - `simulate` splits `grid_cost` into `house_cost` (base load, the same for every plan) and `heating_cost`.
+     The plan hero, Compare cards and editor show "house £x + heating £y".
+   - Settings shows the measured house load, the median over the last 7 whole days of (grid import − heat pump kWh)
+     ÷ 24, from `obs.json`. It warns when the setting is more than 30% away. Hot water and battery losses are included.
+3. **Plan reaches the pump late:**
+   - `deploy/ha/planner_to_thermostat.yaml` and `planner_offset_to_daikin.yaml` now allow a write every 25 minutes
+     (was 55), with catch-up checks at :05/:35 (setpoint) and :07/:37 (offset). **The owner needs to paste both
+     into HA again.**
+   - `/api/status` adds `sync: {at, known}` when the pump and plan differ. It's worked out from
+     `automation.heat_planner_thermostat`'s `last_triggered` (`entities.thermostat_automation`). The header chip and
+     Heating tile show "syncs at HH:MM".
+4. **Local UI edits:**
+   - The chat pending text from the live host is now in the repo.
+   - `/sw.js` is served with the cache name set to a hash of the app files, so every release refreshes phones
+     without a manual bump.
+5. **Hermes adjustments:** `/api/agent/adjust` follows the Cosy-rises rule unless it is sent `override_cosy_rule: true`,
+   and `/api/agent/suggest` never proposes a raise outside Cosy.
+
 ## 4. What the owner still has to do in HA
 1. Review and paste `deploy/ha/planner_to_thermostat.yaml` (setpoint → `climate.altherma_room_temperature`).
 2. Review and paste `deploy/ha/planner_offset_to_daikin.yaml` (lwt_offset → `climate.altherma_leaving_water_offset`).

@@ -434,6 +434,8 @@ body[data-page="settings"] .nav a[href="#settings"], #settings-btn[aria-pressed=
 .set-lab { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .set-lab label { font-weight: 600; font-size: 14px; }
 .set-lab small { color: var(--ink-2); font-size: 12.5px; }
+.set-lab small.set-meas { display: block; margin-top: 4px; }
+.set-lab small.set-meas.warn { color: var(--warn-ink, #9a5b00); font-weight: 500; }
 .set-in { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .num-in { display: inline-flex; align-items: center; gap: 6px; }
 .num-in input, .txt-in { font: inherit; font-size: 14px; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--ink); font-variant-numeric: tabular-nums; }

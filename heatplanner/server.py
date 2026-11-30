@@ -7,10 +7,12 @@ import datetime as dt
 import html
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
+from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -343,6 +345,51 @@ def _ha():
     return HA()
 
 
+LOCAL = ZoneInfo("Europe/London")
+SYNC_MIN_GAP_S = 1500          # must match deploy/ha/planner_to_thermostat.yaml (25 minutes between writes)
+SYNC_MINUTES = (5, 35)        # its time_pattern checks
+
+
+def service_worker():
+    """sw.js with its shell cache named after a hash of the app files, so every release (any change to the
+    page, CSS or JS) gives phones a new worker and fresh files, without anyone bumping a version by hand."""
+    import hashlib
+    h = hashlib.sha1()
+    for n in ("index.html", "app.css", "app.js", "sw.js"):
+        try:
+            with open(os.path.join(STATIC, n), "rb") as f:
+                h.update(f.read())
+        except OSError:
+            pass
+    with open(os.path.join(STATIC, "sw.js"), encoding="utf-8") as f:
+        src = f.read()
+    return re.sub(r'SHELL = "hp-shell-[^"]*"', 'SHELL = "hp-shell-%s"' % h.hexdigest()[:10], src, count=1)
+
+
+def sync_estimate(auto, budget, now=None):
+    """When the HA automation will next copy the plan to the pump: the first :05/:35 check at least 25 minutes
+    after its last write. Without the automation's state we can only give the next check."""
+    now = now or dt.datetime.now(LOCAL)
+    if budget is not None and budget < 15:
+        return {"at": None, "reason": "paused: fewer than 15 Daikin API calls left today"}
+    earliest, known = now, False
+    try:
+        lt = (auto or {}).get("attributes", {}).get("last_triggered")
+        if lt:
+            earliest = max(now, dt.datetime.fromisoformat(lt).astimezone(LOCAL) + dt.timedelta(seconds=SYNC_MIN_GAP_S))
+            known = True
+    except Exception:
+        pass
+    t = earliest.replace(second=0, microsecond=0)
+    if t < earliest:
+        t += dt.timedelta(minutes=1)
+    for _ in range(24 * 60):
+        if t.minute in SYNC_MINUTES:
+            break
+        t += dt.timedelta(minutes=1)
+    return {"at": t.strftime("%H:%M"), "known": known}
+
+
 def live_status():
     """Current readings from HA (cached 60 s). Only HA REST reads: no Daikin cloud calls are made."""
     if STATUS_CACHE["body"] and time.time() - STATUS_CACHE["at"] < 60:
@@ -392,6 +439,8 @@ def live_status():
                          "lwt": a.get("current_temperature")}
     sp, ht = (out.get("climate") or {}).get("setpoint"), (out.get("helper") or {}).get("temperature")
     out["following"] = None if sp is None or ht is None else abs(float(sp) - float(ht)) < 0.26
+    if out["following"] is False:
+        out["sync"] = sync_estimate(get(e["thermostat_automation"]) if e.get("thermostat_automation") else None, out.get("api_budget"))
     ho, ov = (out.get("helper") or {}).get("lwt_offset"), (out.get("offset") or {}).get("value")
     out["offset_following"] = None if ho is None or ov is None else abs(float(ho) - float(ov)) < 0.5
     STATUS_CACHE.update({"at": time.time(), "body": out})
@@ -639,7 +688,9 @@ class H(BaseHTTPRequestHandler):
                 return self.static("index.html")
             if p.startswith("/static/"):
                 return self.static(p[len("/static/"):])
-            if p in ("/sw.js", "/manifest.webmanifest"):   # served from the root so the worker can control "/"
+            if p == "/sw.js":   # served from the root so the worker can control "/"
+                return self.send(200, service_worker(), "text/javascript; charset=utf-8")
+            if p == "/manifest.webmanifest":
                 return self.static(p[1:])
             if p == "/classic":
                 return self.send(200, page(), "text/html; charset=utf-8")
@@ -769,9 +820,10 @@ class H(BaseHTTPRequestHandler):
                     if RUN["state"] == "running":
                         return 409, json.dumps({"error": "the model is re-running; try again in a minute"}), "application/json"
                 res = agent.adjust(_ha(), cfg, plan, body.get("values"), body.get("offsets"), body.get("reason", ""),
-                                   post_update=body.get("post_update", True))
+                                   post_update=body.get("post_update", True), override_cosy_rule=bool(body.get("override_cosy_rule")))
                 STATUS_CACHE["at"] = 0
-                _log("agent_adjust", reason=body.get("reason", "")[:200], revision=(res["revision"] or {}).get("id"))
+                _log("agent_adjust", reason=body.get("reason", "")[:200], revision=(res["revision"] or {}).get("id"),
+                     override_cosy_rule=bool(body.get("override_cosy_rule")))
                 return 200, json.dumps(res), "application/json"
         except (ValueError, StopIteration, KeyError) as e:
             return 400, json.dumps({"error": str(e) or "bad request"}), "application/json"

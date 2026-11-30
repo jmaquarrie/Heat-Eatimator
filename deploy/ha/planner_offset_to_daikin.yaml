@@ -7,9 +7,9 @@
 # Paste it in yourself next to planner_to_thermostat.yaml; the planner never installs it.
 #
 # Daikin cloud budget (about 35 spare calls a day): writes only when the planned offset differs
-# from the current one, at most once every 55 minutes, never below 15 calls left, and only within
-# the entity's own min/max. Plans typically change the offset 2-4 times a day. The hourly :07
-# trigger is a catch-up for a change skipped by the 55-minute rule.
+# from the current one, at most once every 25 minutes, never below 15 calls left, and only within
+# the entity's own min/max. Plans typically change the offset 0-4 times a day. The :07 and :37
+# triggers are catch-ups for a change skipped by the 25-minute rule.
 
 alias: Heat planner -> leaving-water offset
 description: Follow lwt_offset from schedule.heat_pump_planner (rate limited).
@@ -22,6 +22,8 @@ triggers:
     attribute: lwt_offset
   - trigger: time_pattern
     minutes: "7"
+  - trigger: time_pattern
+    minutes: "37"
 conditions:
   - condition: template
     value_template: >
@@ -36,7 +38,7 @@ conditions:
   - condition: template
     value_template: >
       {% set last = this.attributes.last_triggered %}
-      {{ last is none or (now() - last).total_seconds() > 3300 }}
+      {{ last is none or (now() - last).total_seconds() > 1500 }}
   - condition: template
     value_template: >
       {{ states('sensor.altherma_gateway_ratelimit_remaining_day') | float(99) >= 15 }}

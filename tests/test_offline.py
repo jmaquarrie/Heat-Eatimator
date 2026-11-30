@@ -229,6 +229,15 @@ class Offline(unittest.TestCase):
         big = list(sg["current"]["values"]); big[6] = min(22, big[6] + 3) if big[6] <= 19 else big[6] - 3
         with self.assertRaises(ValueError):                           # more than 2 °C in one go
             agent.adjust(ha, cfg, self.plan, big, sg["current"]["offsets"], "testing a big jump")
+        from heatplanner import model
+        ok = model.rise_blocks(cfg)
+        for i, (c, n) in enumerate(zip(sg["current"]["values"], sg["suggested"]["values"])):
+            if not ok[i]:
+                self.assertLessEqual(n, c, "suggestion raises block %d outside Cosy" % i)
+        up = list(sg["current"]["values"]); up[4] = min(22, up[4] + 0.5)   # 16-19 is outside Cosy
+        if up[4] > sg["current"]["values"][4] and 4 not in sg["locked_blocks"]:
+            with self.assertRaisesRegex(ValueError, "Cosy"):
+                agent.adjust(ha, cfg, self.plan, up, sg["current"]["offsets"], "testing the cosy rule on adjust")
         vals = list(sg["current"]["values"]); vals[6] = vals[6] + 0.5 if vals[6] < 22 else vals[6] - 0.5
         res = agent.adjust(ha, cfg, self.plan, vals, sg["current"]["offsets"], "House is running cool, warming the evening")
         self.assertEqual(res["revision"]["by"], "hermes")
@@ -238,6 +247,17 @@ class Offline(unittest.TestCase):
             agent.adjust(ha, cfg, data.load_json("plan_latest.json", None), sg["current"]["values"], sg["current"]["offsets"], "and back again")
         today = agent.now_local().date().isoformat()                  # after 22:00 Hermes adjusts the rest of today
         self.assertTrue(any(r["by"] == "hermes" for r in revisions.for_date(today) + revisions.for_date(self.plan["for_date"])))
+
+    def test_sync_estimate(self):
+        import datetime as dt
+        from heatplanner import server
+        n = dt.datetime(2026, 11, 30, 8, 1, tzinfo=server.LOCAL)
+        auto = {"attributes": {"last_triggered": "2026-11-30T07:50:00+00:00"}}
+        self.assertEqual(server.sync_estimate(auto, 100, n), {"at": "08:35", "known": True})   # 25 min after 07:50 -> 08:15 -> next check 08:35
+        self.assertEqual(server.sync_estimate(None, 100, n)["at"], "08:05")
+        self.assertIsNone(server.sync_estimate(None, 3, n)["at"])
+        self.assertIn('hp-shell-', server.service_worker())
+        self.assertNotIn('hp-shell-v', server.service_worker())
 
     def test_points_score(self):
         self.assertEqual(planner.score_points(5.0, 5.0), 100)          # routine = 100
@@ -366,6 +386,34 @@ class Offline(unittest.TestCase):
             vals[2] = vals[1] + 0.5            # 07:00 block above 04:00 block
             with self.assertRaises(ValueError):
                 ai.set_routine(None, self.cfg, self.plan, self.plan["for_date"], vals, b["offsets"], reason="testing the cosy rule here")
+
+    def test_min_setpoint_is_a_hard_floor(self):
+        """Issue 2026-11-30: min_setpoint_c 19 still produced 18.0 blocks (routine start values and the Cosy-rule
+        clip carried 18.0 through). Every generated plan must stay >= min_setpoint_c, rule on or off."""
+        import copy
+        from heatplanner import model, planner
+        base = copy.deepcopy(self.cfg)
+        base["comfort"] = dict(base["comfort"], min_setpoint_c=19.0, focus=1)
+        ctx, _, params, _, fixed_off = planner.sim_context(base, self.plan)
+        fixed = [(a, b, 18.0) for a, b in base["blocks"]]     # in force tonight: 18.0, below the new minimum
+        routine = [18.0, 20.0, 18.0, 20.5, 19.0, 19.0, 18.0]
+        offs = [0] * len(base["blocks"])
+        fo = model.blocks_from_values(base, offs)
+        for rule in (True, False):
+            cfg = dict(base, optimiser=dict(base["optimiser"], cosy_rises_only=rule))
+            strat = planner.strategies(cfg, ctx, routine, prev=18.0)
+            for k, v in strat.items():
+                if k != "Current routine":
+                    self.assertGreaterEqual(min(v), 19.0, "%s (rule %s): %s" % (k, rule, v))
+            vals, o, _ = model.optimise(cfg, params, ctx, fixed, list(strat.values()), offsets=offs, fixed_off=fo,
+                                        tune_offsets=True, offset_cands=model.offset_candidates(cfg), passes=2, offset_starts=1)
+            self.assertGreaterEqual(min(vals), 19.0, "Optimised (rule %s): %s" % (rule, vals))
+        self.assertEqual(model.clamp_setpoints(base, [17, 18.2, 19.3, 25]), [19.0, 19.0, 19.5, base["comfort"]["max_setpoint_c"]])
+
+    def test_house_and_heating_cost_split(self):
+        for r in self.plan["strategies"].values():
+            self.assertAlmostEqual(r["house_cost"] + r["heating_cost"], r["grid_cost"], places=6)
+            self.assertGreater(r["house_cost"], 0)
 
     def test_chat_channel(self):
         from heatplanner import agent

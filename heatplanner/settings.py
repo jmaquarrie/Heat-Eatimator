@@ -22,12 +22,12 @@ SECTIONS = [
         ("comfort.target_c", "num", "Comfortable temperature", "°C", 17, 23, 0.5, "Used by the Steady strategy and as your everyday target."),
         ("comfort.soft_floor_c", "num", "Comfort floor", "°C", 15, 22, 0.1, "Below this while you're home and awake counts as \"below comfort\"."),
         ("comfort.hard_floor_c", "num", "Hard floor", "°C", 14, 22, 0.1, "Below this is penalised much more heavily."),
-        ("comfort.sleep_floor_c", "num", "Overnight floor", "°C", 12, 21, 0.1, "Minimum while asleep."),
-        ("comfort.away_floor_c", "num", "Away floor", "°C", 8, 20, 0.5, "Minimum while nobody is home."),
+        ("comfort.sleep_floor_c", "num", "Overnight floor", "°C", 12, 21, 0.1, "Comfort floor while asleep: falling below it is penalised in the score. It is not a setpoint limit; see Lowest setpoint allowed."),
+        ("comfort.away_floor_c", "num", "Away floor", "°C", 8, 20, 0.5, "Comfort floor while nobody is home: falling below it is penalised in the score. It is not a setpoint limit; see Lowest setpoint allowed."),
         ("comfort.soft_penalty_gbp_per_kh", "num", "Cost of being a bit cold", "£ per °C·h", 0, 2, 0.01, "How much 1 °C below the comfort floor for an hour is worth avoiding. Raise it to favour comfort over cost."),
         ("comfort.hard_penalty_gbp_per_kh", "num", "Cost of being properly cold", "£ per °C·h", 0, 5, 0.05, "The same below the hard, overnight and away floors."),
         ("comfort.end_of_day_c", "num", "End-of-day reference", "°C", 15, 22, 0.5, "Heat below this left at 04:00 the day after is charged for, so plans don't run the house down at the end."),
-        ("comfort.min_setpoint_c", "num", "Lowest setpoint allowed", "°C", 10, 20, 0.5, "The planner and editor never go below this."),
+        ("comfort.min_setpoint_c", "num", "Lowest setpoint allowed", "°C", 10, 20, 0.5, "Hard lower bound for every setpoint: the optimiser, every generated plan, Hermes and the editor never go below this, even if the schedule in force tonight is lower."),
         ("comfort.max_setpoint_c", "num", "Highest setpoint allowed", "°C", 18, 26, 0.5, "The planner and editor never go above this."),
     ]},
     {"id": "routine", "title": "Your day", "intro": "When you sleep and when you're usually out. Specific days are set in Who's home.", "fields": [
@@ -40,7 +40,7 @@ SECTIONS = [
         ("fire.from", "num", "Fire lit from", "h", 0, 24, 0.5, ""),
         ("fire.to", "num", "Fire out by", "h", 0, 24, 0.5, ""),
         ("fire.extra_gain_kw", "num", "Heat from the fire", "kW", 0, 6, 0.1, "Extra heat the fire adds to the thermostat room."),
-        ("house_load_kw", "num", "House electricity (excl. heat pump)", "kW", 0, 3, 0.05, "Average background load the battery also covers."),
+        ("house_load_kw", "num", "House electricity (excl. heat pump)", "kW", 0, 3, 0.05, "Average background load (everything except the heat pump), which the battery also covers. The same for every plan, so it changes the headline £ but not which plan wins; plans show it separately as \"house\". Compare with your measured figure shown here."),
     ]},
     {"id": "tariff", "title": "Tariff", "intro": "Octopus Cosy prices and windows.", "fields": [
         ("tariff.auto_detect", "bool", "Detect prices automatically", "", None, None, None, "Re-read the three prices from your Octopus rate history after each data run. Turn off to use the prices below."),
@@ -109,7 +109,7 @@ SECTIONS = [
         for k, label in [("outdoor", "Outdoor temperature"), ("room", "Room temperature"), ("heat_kwh", "Heating kWh today"),
                          ("cop", "Calculated COP"), ("lwt", "Leaving water temperature"), ("rate", "Octopus current rate"),
                          ("battery_soc", "Battery charge (%)"), ("heating", "Heating running"), ("person", "Presence"),
-                         ("climate", "Thermostat (climate)"), ("lwt_offset", "Leaving water offset (climate)"),
+                         ("climate", "Thermostat (climate)"), ("thermostat_automation", "Planner → thermostat automation"), ("lwt_offset", "Leaving water offset (climate)"),
                          ("api_budget", "Daikin API calls left"), ("grid_import_kwh", "Grid import (kWh counter)"),
                          ("grid_power", "Grid power (W)"), ("battery_charge_w", "Battery charging power"),
                          ("battery_discharge_w", "Battery discharging power")]
@@ -165,12 +165,20 @@ def get_settings():
     over = data.load_json("config.json", {})
     fitted = model.deep_merge(model.DEFAULT_PARAMS, data.load_json("params.json", {}).get("params", {}))
     out = []
+    try:
+        house = data.measured_house_load()
+    except Exception:
+        house = None
     for sec in SECTIONS:
         fs = []
         for path, kind, label, unit, lo, hi, step, help_ in sec["fields"]:
             val, dflt, src = current(path, cfg, over, fitted)
             fs.append({"path": path, "kind": kind, "label": label, "unit": unit, "min": lo, "max": hi, "step": step,
                        "help": help_, "value": val, "default": dflt, "source": src})
+            if path == "house_load_kw" and house:
+                fs[-1]["measured"] = {"value": house["kw"], "text": "Measured %.2f kW: median of the last %d whole days of grid import minus heat pump "
+                                      "(%s: %.1f kWh grid, %.1f kWh pump). Includes hot water and battery losses." % (
+                                          house["kw"], house["days"], house["last"], house["last_grid_kwh"], house["last_heat_kwh"])}
         out.append({"id": sec["id"], "title": sec["title"], "intro": sec["intro"], "fields": fs})
     return {"sections": out, "log": data.load_json(LOG, [])[-30:]}
 

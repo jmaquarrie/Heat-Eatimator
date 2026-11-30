@@ -57,6 +57,7 @@ DEFAULT_CONFIG = {
         "battery_charge_w": "sensor.anker_solix_battery_charging_power",       # stored for learning real battery behaviour
         "battery_discharge_w": "sensor.anker_solix_battery_discharging_power",
         "climate": "climate.altherma_room_temperature",              # read-only: used to check the pump follows the plan
+        "thermostat_automation": "automation.heat_planner_thermostat",  # read-only: when it last wrote (sync estimate)
         "lwt_offset": "climate.altherma_leaving_water_offset",      # its target temperature is the offset (K)
         "api_budget": "sensor.altherma_gateway_ratelimit_remaining_day",
     },
@@ -315,6 +316,7 @@ def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
     house = cfg["house_load_kw"]
     fire = cfg["fire"]
     grid_cost = 0.0
+    house_cost = 0.0   # share of grid_cost from the house's base load (the same for every plan); the rest is heating
     kwh_hp = 0.0
     kwh_by_slot = {"cosy": 0.0, "standard": 0.0, "peak": 0.0}
     pen = 0.0
@@ -380,6 +382,8 @@ def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
                 soc -= d / eta
                 grid = (load * DT - d) / DT
         grid_cost += grid * DT * rate
+        if load > 0:
+            house_cost += grid * DT * rate * house / load
         cost_slot[slot] += grid * DT * rate
         kwh_hp += el * DT
         kwh_by_slot[slot] += el * DT
@@ -405,7 +409,7 @@ def simulate(cfg, params, plan, ctx, use_battery=True, trace=False):
         offs = [plan["fixed_off"][-1][2]] + [b[2] for b in plan["day_off"]]
         writes = sum(1 for a, b in zip(offs, offs[1:]) if a != b) * cfg.get("lwt_offset", {}).get("write_cost_gbp", 0.01)
     total = grid_cost - batt_value + terminal + pen + writes
-    out = {"writes": writes, "grid_cost": grid_cost, "batt_value": batt_value, "terminal": terminal, "penalty": pen,
+    out = {"writes": writes, "grid_cost": grid_cost, "house_cost": house_cost, "heating_cost": grid_cost - house_cost, "batt_value": batt_value, "terminal": terminal, "penalty": pen,
            "total": total, "kwh_hp": kwh_hp, "kwh_by_slot": kwh_by_slot, "t_end": t_room,
            "t_min_awake": tmin, "hours_below": hours_below, "soc_end": soc, "cost_slot": cost_slot}
     if trace:
@@ -438,16 +442,28 @@ def rise_blocks(cfg):
     return [any(x < b and a < y for x, y in cfg["tariff"]["cosy"]) for a, b in cfg["blocks"]]
 
 
+def clamp_setpoints(cfg, values):
+    """Snap setpoints onto the allowed grid: never below comfort.min_setpoint_c (the hard lower bound for any
+    setpoint the planner generates) or above max_setpoint_c."""
+    cands = setpoint_candidates(cfg)
+    return [min(cands, key=lambda c: (abs(c - float(v)), -c)) for v in values]
+
+
 def enforce_cosy_rises(cfg, values, prev, preheat=False):
     """Make a setpoint list obey the Cosy-rises rule. prev = the setpoint in force just before the first block.
     A block outside Cosy can't be above the block before it: it is clipped down, or with preheat the warm-up is
     moved back into the latest earlier Cosy block of the day (if there is one)."""
+    v = clamp_setpoints(cfg, values)
     if not cosy_rises_only(cfg):
-        return list(values)
+        return v
     ok = rise_blocks(cfg)
-    v = list(values)
+    floor = cfg["comfort"]["min_setpoint_c"]
+    if prev is not None:     # what was in force before may be below today's minimum: the minimum still wins
+        prev = max(prev, floor)
     for i in range(len(v)):
         before = v[i - 1] if i else prev
+        if before is None:
+            continue
         if ok[i] or v[i] <= before:
             continue
         j = max((k for k in range(i) if ok[k]), default=None) if preheat else None
@@ -504,7 +520,7 @@ def optimise(cfg, params, ctx, fixed, starts, use_battery=True, passes=4, offset
     rule = cosy_rises_only(cfg)
     prev0 = fixed[-1][2] if fixed else None
     ok = rise_blocks(cfg)
-    fix = (lambda v: enforce_cosy_rises(cfg, v, prev0)) if rule and prev0 is not None else (lambda v: v)
+    fix = (lambda v: enforce_cosy_rises(cfg, v, prev0)) if rule and prev0 is not None else (lambda v: clamp_setpoints(cfg, v))
     pairs = [(fix(list(st)), list(offsets) if offsets is not None else None) for st in starts]
     if tune_offsets and offsets is not None and ocands:
         lo, hi = min(ocands), max(ocands)

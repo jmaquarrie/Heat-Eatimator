@@ -239,6 +239,16 @@ old code).
 - Settings is now a separate page (`body[data-page="settings"]`), opened from the header gear, the nav or
   `#settings`.
 
+## Update 30 Nov: warm-ups only in Cosy
+- `optimiser.cosy_rises_only` (default true, a checkbox in Settings → Planner):
+  - `model.rise_blocks()` marks the blocks that overlap a Cosy window;
+  - `model.enforce_cosy_rises()` clips any rise outside them (with `preheat=True` it moves the rise back
+    into the latest earlier Cosy block instead).
+- `model.optimise()` projects every candidate onto the rule. Raising a Cosy block also tries carrying the
+  value through the following hold-only blocks.
+- `planner.strategies(..., prev=)` applies the rule to the generated strategies. The routine is left alone.
+- `ai.set_routine` refuses a rise outside Cosy while the rule is on.
+
 ## 4. What the owner still has to do in HA
 1. Review and paste `deploy/ha/planner_to_thermostat.yaml` (setpoint → `climate.altherma_room_temperature`).
 2. Review and paste `deploy/ha/planner_offset_to_daikin.yaml` (lwt_offset → `climate.altherma_leaving_water_offset`).

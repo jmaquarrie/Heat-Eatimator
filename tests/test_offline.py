@@ -339,6 +339,34 @@ class Offline(unittest.TestCase):
         # and the optimiser should do at least as well as steady low-flow
         self.assertLessEqual(st["Optimised"]["total"], st["Steady low-flow"]["total"] + 1e-6)
 
+    def test_cosy_rises_only(self):
+        from heatplanner import model
+        cfg = model.DEFAULT_CONFIG
+        ok = model.rise_blocks(cfg)          # blocks 04-07, 13-16, 22-24 overlap Cosy
+        self.assertEqual(ok, [False, True, False, True, False, False, True])
+        self.assertEqual(model.enforce_cosy_rises(cfg, [20, 20, 21, 20, 21, 20, 19], 18), [18, 20, 20, 20, 20, 20, 19])
+        # preheat moves a warm-up into the latest earlier Cosy block instead of losing it
+        self.assertEqual(model.enforce_cosy_rises(cfg, [18, 19.5, 20, 20, 20, 20, 19.5], 18, preheat=True), [18, 20, 20, 20, 20, 20, 19.5])
+        off = dict(cfg, optimiser=dict(cfg["optimiser"], cosy_rises_only=False))
+        self.assertEqual(model.enforce_cosy_rises(off, [20, 20, 21], 18), [20, 20, 21])
+        # every generated plan obeys it (your routine is the baseline and is left alone)
+        prev = self.plan["sim"]["fixed"][-1][2]
+        for name, r in self.plan["strategies"].items():
+            if name in ("Current routine", "Your edit", "AI routine"):
+                continue
+            v = r["values"]
+            for i in range(len(v)):
+                if not ok[i]:
+                    self.assertLessEqual(v[i], v[i - 1] if i else prev, "%s raises block %d outside Cosy" % (name, i))
+        # Hermes's AI routine is held to the same rule
+        from heatplanner import ai
+        b = ai.base(self.cfg, self.plan, self.plan["for_date"])
+        if not b["ended_blocks"]:
+            vals = list(b["values"])
+            vals[2] = vals[1] + 0.5            # 07:00 block above 04:00 block
+            with self.assertRaises(ValueError):
+                ai.set_routine(None, self.cfg, self.plan, self.plan["for_date"], vals, b["offsets"], reason="testing the cosy rule here")
+
     def test_chat_channel(self):
         from heatplanner import agent
         m1 = agent.chat_add("you", "Can you warm the snug for 7pm?")

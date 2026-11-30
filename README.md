@@ -156,6 +156,25 @@ comfort for more.
 Planning is also about 8× faster: weather, tariff, occupancy and COP-at-the-curve are computed once per
 plan instead of once per candidate (a demo plan build went from 77 s to 10 s).
 
+### Warm-ups only in Cosy
+
+`optimiser.cosy_rises_only` (default on; the Settings checkbox "Only raise the temperature in Cosy windows"):
+* The optimiser may raise the setpoint only in blocks that overlap a Cosy window: 04–07, 13–16 and 22–24 with
+  the default blocks. In every other block it can hold or lower the setpoint, never raise it. Block 00–04
+  is compared with the 22–24 setpoint in force the evening before.
+* Generated strategies (Steady, Steady low-flow) move their warm-up back into the latest earlier Cosy block.
+  For example, Steady low-flow goes to 20° at 04:00 rather than at 07:00.
+* Hermes's AI routine is refused if it raises the setpoint outside Cosy.
+* Your routine (the baseline) and your own hand edits aren't restricted.
+* The rule acts on setpoints. If the room drifts below a held setpoint outside Cosy, the pump still tops it
+  back up to that setpoint, as it would in real life.
+
+Demo data, 30 Nov:
+* Rule on: Optimised is 18° until 04:00 (the previous evening ended at 18°), 19.5° until 13:00, 20° until
+  22:00, then 19.5°. That's £3.47, with 1.8 h below comfort.
+* Rule off: 19.5° from midnight, the same afterwards. That's £3.43, with 0.2 h below comfort.
+* Most of the gap is the first night: once the planner's own 22–24 block is 19.5°, 00–04 can hold 19.5° too.
+
 ## Battery and other entities
 
 * The battery is modelled at 2.5 kW charge and discharge (it is managed in the Anker app, not HA).
